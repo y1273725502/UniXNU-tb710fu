@@ -1,5 +1,8 @@
 name: TB710FU macOS 27 kernel
 on:
+  push:
+    branches:
+      - opdunlock-build
   workflow_dispatch:
     inputs:
       stage:
