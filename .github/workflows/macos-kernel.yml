@@ -1,8 +1,5 @@
 name: TB710FU macOS 27 kernel
 on:
-  push:
-    branches:
-      - opdunlock-build
   workflow_dispatch:
     inputs:
       stage:
@@ -256,7 +253,7 @@ jobs:
           python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
           [ -f "$work/tree/build/tb710fu-a750/build-report.json" ] && cp "$work/tree/build/tb710fu-a750/build-report.json" .work/artifacts/tb710fu-a750-build-report.json
       - name: Build unixnu-wpa_supplicant for macOS arm64e
-        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        if: false
         run: |
           set -euo pipefail
           work=$(cat .work/resolved-work.txt)
