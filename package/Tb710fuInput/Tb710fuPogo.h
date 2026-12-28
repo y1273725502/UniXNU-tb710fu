@@ -15,8 +15,6 @@
 #include <stddef.h>
 #include <string.h>
 
-#include "Tb710fuHid.h"
-
 #define TB710FU_POGO_PPP_FLAG1          0x7Eu
 #define TB710FU_POGO_PPP_FLAG2          0xFFu
 #define TB710FU_POGO_PPP_ESC            0x7Du
@@ -97,9 +95,12 @@ struct tb710fu_pogo_state {
     uint8_t parseState;
     uint8_t rxRaw[256];
     size_t rxRawLen;
+    bool fnMode;
     bool tpDisabled;
-    struct tb710fu_pogo_key_state keys;
-    uint8_t lastKbReport[TB710FU_HID_KEYBOARD_BYTES];
+    uint8_t kbModifiers;
+    uint8_t kbKeys[6];
+    uint16_t mmUsage[2];
+    uint8_t lastKbReport[8];
     int8_t trackId;
     bool touchHavePrev;
     int32_t touchPrevX;
@@ -583,51 +584,39 @@ static inline size_t pogo_uart_read_bytes(struct tb710fu_pogo_state *st, uint8_t
     }
     if (got > cap) got = cap;
 
-    /* If a stale/last-byte boundary ended the RX command while bytes were still
-     * in FIFO, re-arm immediately after draining instead of waiting for a
-     * future poll that happens to see wc==0 (which leaves RX stopped and lets
-     * incoming touch frames overrun the FIFO under CPU load). */
-    if ((rd32(st->se7, TB710FU_GENI_STATUS) & TB710FU_GENI_S_STATUS_ACTIVE) == 0u) {
-        pogo_se_arm_rx(st);
-    }
     const uint32_t sIrq = rd32(st->se7, TB710FU_GENI_S_IRQ_STATUS);
     if (sIrq != 0u) wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, sIrq);
     if ((sIrq & TB710FU_GENI_S_RX_ERR_BITS) != 0u) {
-        ++st->rxErrors;
         pogo_se_abort_rx(st);
         pogo_se_arm_rx(st);
     }
     return got;
 }
 
-static inline bool pogo_send_cmd(struct tb710fu_pogo_state *st, const uint8_t *cmd, size_t len)
+static inline void pogo_send_cmd(struct tb710fu_pogo_state *st, const uint8_t *cmd, size_t len)
 {
     uint8_t enc[48];
     const size_t encLen = pogo_ppp_encode(cmd, len, (uint8_t)((++st->txSeq) & 0x7Fu), enc, sizeof(enc));
     if (encLen > 0u && pogo_uart_write_raw(st, enc, encLen)) {
         ++st->txFrames;
-        return true;
     }
-    return false;
 }
 
-static inline bool pogo_send_enable_seq(struct tb710fu_pogo_state *st, bool withWake)
+static inline void pogo_send_enable_seq(struct tb710fu_pogo_state *st, bool withWake)
 {
     static const uint8_t wake[4]         = { 0x7Eu, 0x7Eu, 0x7Eu, 0x7Eu };
     static const uint8_t powerOn[5]      = { 0x6Au, 0x03u, 0x36u, 0x01u, 0x00u };
     static const uint8_t touchOn[5]      = { 0x6Au, 0x03u, 0x21u, 0x01u, 0x01u };
     static const uint8_t autoSleepOff[6] = { 0x6Au, 0x04u, 0x33u, 0x02u, 0x00u, 0x00u };
-    bool ok = true;
     if (withWake) {
-        if (!pogo_uart_write_raw(st, wake, sizeof(wake))) ok = false;
+        (void)pogo_uart_write_raw(st, wake, sizeof(wake));
         IOSleep(20);
     }
-    if (!pogo_send_cmd(st, powerOn, sizeof(powerOn))) ok = false;
+    pogo_send_cmd(st, powerOn, sizeof(powerOn));
     IOSleep(5);
-    if (!pogo_send_cmd(st, touchOn, sizeof(touchOn))) ok = false;
+    pogo_send_cmd(st, touchOn, sizeof(touchOn));
     IOSleep(5);
-    if (!pogo_send_cmd(st, autoSleepOff, sizeof(autoSleepOff))) ok = false;
-    return ok;
+    pogo_send_cmd(st, autoSleepOff, sizeof(autoSleepOff));
 }
 
 static inline bool pogo_init(struct tb710fu_pogo_state *st)

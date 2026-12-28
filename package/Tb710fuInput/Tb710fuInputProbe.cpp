@@ -38,10 +38,10 @@
 #include "Tb710fuStandby.h"
 #include "Tb710fuTouchPacing.h"
 #include "../Tb710fuPowerPolicy.h"
-#include "Tb710fuPogoTrackpad.h"
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchGesture.h"
 #include "Tb710fuPogoGestures.h"
+#include "Opd2515KbdProto.h"
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
@@ -62,16 +62,12 @@ extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, ui
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
-#include <mach/mach_time.h>
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
-#include <libkern/c++/OSKext.h>
-#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
-#include <IOKit/IOCatalogue.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -91,7 +87,6 @@ extern "C" {
 #include "Tb710fuNvtFirmware.h"
 #include "Tb710fuSpmi.h"
 #include "Tb710fuTracker.h"
-#include "Tb710fuPogoLed.h"
 
 int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
@@ -110,10 +105,6 @@ void tb710fu_fw_close(void *handle) __attribute__((weak_import));
  * link time against the fileset. Declaring it inside the anonymous namespace
  * below gives it internal linkage and fails -Wundefined-internal. */
 extern kmod_info_t g_kernel_kmod_info;
-
-/* Kernel libkern XML unserializer (external C++ linkage, exported symbol
- * __Z16OSUnserializeXMLPKcPP8OSString in prelinked kernel.macho). */
-extern OSObject *OSUnserializeXML(const char *xmlString, OSString **errorString);
 
 namespace {
 
@@ -183,7 +174,9 @@ enum HidDeviceKind {
     kHidAls = 4,
     kHidAccel = 5,
     kHidPen = 6,
-    kHidPogoTrackpad = 10,
+    kHidPogoMouse = 7,
+    kHidTrackpad = 8,
+    kHidTouchCtrl = 9,
 };
 
 struct InputBuffers {
@@ -198,7 +191,12 @@ struct InputBuffers {
     uint64_t alsVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t accelVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t penVtable[TB710FU_HID_VTABLE_SLOTS];
-    uint64_t pogoTrackpadVtable[TB710FU_HID_VTABLE_SLOTS];
+    uint64_t pogoMouseVtable[TB710FU_HID_VTABLE_SLOTS];
+    uint64_t trackpadVtable[TB710FU_HID_VTABLE_SLOTS];
+    uint64_t touchCtrlVtable[TB710FU_HID_VTABLE_SLOTS];
+    opd2515_touch::TouchGestureEngine gesture;
+    opd2515_touch::GestureConfig activeCfg;
+    opd2515_kbd::KbdTouchSplitState kbdSplit;
 };
 InputBuffers *gBuf = nullptr;
 
@@ -209,7 +207,9 @@ InputBuffers *gBuf = nullptr;
 ::IOService *gAlsDevice = nullptr;
 ::IOService *gAccelDevice = nullptr;
 ::IOService *gPenDevice = nullptr;
-::IOService *gPogoTrackpadDevice = nullptr;
+::IOService *gPogoMouseDevice = nullptr;
+::IOService *gTrackpadDevice = nullptr;
+::IOService *gTouchCtrlDevice = nullptr;
 ::IOService *gHidResource = nullptr;
 
 bool gTouchVtableReady = false;
@@ -219,7 +219,9 @@ bool gKeyboardVtableReady = false;
 bool gAlsVtableReady = false;
 bool gAccelVtableReady = false;
 bool gPenVtableReady = false;
-bool gPogoTrackpadVtableReady = false;
+bool gPogoMouseVtableReady = false;
+bool gTrackpadVtableReady = false;
+bool gTouchCtrlVtableReady = false;
 bool gHidMetaAttempted = false;
 bool gTouchReportSent = false;
 bool gKeysReportSent = false;
@@ -242,93 +244,74 @@ IOBufferMemoryDescriptor *gKeyboardReport = nullptr;
 IOBufferMemoryDescriptor *gAlsReport = nullptr;
 IOBufferMemoryDescriptor *gAccelReport = nullptr;
 IOBufferMemoryDescriptor *gPenReport = nullptr;
-IOBufferMemoryDescriptor *gPogoTrackpadReport = nullptr;
-uint8_t gPogoTrackpadGetReply[160];
-size_t gPogoTrackpadGetReplyLength = 0u;
-bool gPogoTrackpadGetReplyValid = false;
-bool gPogoNativeKextLoadAttempted = false;
-int gPogoNativeKextLoadResult = -1;
-int gPogoMultitouchKextLoadResult = -1;
-bool gPogoTrackpadPersonalityInstalled = false;
+IOBufferMemoryDescriptor *gPogoMouseReport = nullptr;
+IOBufferMemoryDescriptor *gTrackpadReport = nullptr;
 
-/* Field diagnostics for the native trackpad handshake.  These are plain
- * counters and bounded logs published as device properties, so a failed
- * bring-up can be diagnosed from ioreg without rebuilding or an external
- * debugger. */
-uint32_t gPogoTpDiagStats[16];
-uint8_t gPogoTpDiagGet[32u * 4u];
-uint8_t gPogoTpDiagSet[32u * 16u];
+/* OPD Touch Control / Gesture / 6KRO Virtual Keyboard state */
+volatile uint32_t gTouchActiveMode = opd2515_touch::kModeTouch;
+volatile uint32_t gTouchModeSeq = 1u;
+volatile uint32_t gTouchCfgSeq = 1u;
+uint32_t gTouchAppliedCfgSeq = 0u;
+volatile uint32_t gTouchActionSeq = 0u;
+volatile uint32_t gTouchSmartZoomed = 0u;
+volatile uint32_t gKbdActiveMods = 0u;
+volatile uint64_t gKbdActiveKeysPacked = 0ULL;
+volatile uint64_t gKbdDirectRectPacked = 0ULL;
+volatile uint64_t gKbdDirectRect2Packed = 0ULL;
+volatile uint32_t gKbdInjectCount = 0u;
+IOLock *gKbdQueueLock = nullptr;
 
-static void pogo_tp_diag_publish(uint32_t submitCall = 0u)
+struct KbdInjectItem {
+    uint8_t type; /* 0 = key tap (mod+usage), 4 = publish mode, 5 = gesture action, 6 = 6KRO set state, 7 = clear all */
+    uint8_t mods;
+    uint16_t usage;
+    uint8_t keys[6];
+};
+constexpr unsigned kKbdQueueCap = 64u;
+KbdInjectItem gKbdQueue[kKbdQueueCap];
+unsigned gKbdQueueHead = 0u;
+unsigned gKbdQueueTail = 0u;
+thread_t gKbdInjectThread = nullptr;
+
+void kbd_enqueue_item(const KbdInjectItem &item)
 {
-    if (!gPogoTrackpadDevice) return;
-    {
-        OSData *data = OSData::withBytes(gPogoTpDiagStats, sizeof(gPogoTpDiagStats));
-        if (data) {
-            gPogoTrackpadDevice->setProperty("Tb710fuTpDiagStats", data);
-            data->release();
-        }
+    if (!gKbdQueueLock) return;
+    IOLockLock(gKbdQueueLock);
+    const unsigned next = (gKbdQueueHead + 1u) % kKbdQueueCap;
+    if (next != gKbdQueueTail) {
+        gKbdQueue[gKbdQueueHead] = item;
+        gKbdQueueHead = next;
+        IOLockWakeup(gKbdQueueLock, &gKbdQueueHead, true);
     }
-    {
-        uint32_t calls = __atomic_load_n(&gPogoTpDiagStats[8], __ATOMIC_RELAXED);
-        if (calls > 32u) calls = 32u;
-        if (calls != 0u) {
-            OSData *data = OSData::withBytes(gPogoTpDiagGet, calls * 4u);
-            if (data) {
-                gPogoTrackpadDevice->setProperty("Tb710fuTpDiagGet", data);
-                data->release();
-            }
-        }
-    }
-    {
-        uint32_t calls = __atomic_load_n(&gPogoTpDiagStats[9], __ATOMIC_RELAXED);
-        if (calls > 32u) calls = 32u;
-        if (calls != 0u) {
-            OSData *data = OSData::withBytes(gPogoTpDiagSet, calls * 16u);
-            if (data) {
-                gPogoTrackpadDevice->setProperty("Tb710fuTpDiagSet", data);
-                data->release();
-            }
-        }
-    }
-    (void)submitCall;
+    IOLockUnlock(gKbdQueueLock);
 }
 
-static void pogo_tp_diag_note_get(uint8_t report_id, uint32_t report_type,
-                                  uint32_t options, IOByteCount length)
+void kbd_enqueue_tap(uint8_t mods, uint16_t usage)
 {
-    const uint32_t call = __atomic_fetch_add(&gPogoTpDiagStats[8], 1u, __ATOMIC_RELAXED);
-    gPogoTpDiagStats[12] = report_id;
-    gPogoTpDiagStats[14] = (uint32_t)length;
-    if (call < 32u) {
-        uint8_t *entry = &gPogoTpDiagGet[call * 4u];
-        entry[0] = report_id;
-        entry[1] = (uint8_t)report_type;
-        entry[2] = (uint8_t)(options >> 8);
-        entry[3] = (uint8_t)(length > 255u ? 255u : length);
-    }
-    pogo_tp_diag_publish();
+    KbdInjectItem it = {};
+    it.type = 0u;
+    it.mods = mods;
+    it.usage = usage;
+    kbd_enqueue_item(it);
 }
 
-static void pogo_tp_diag_note_set(uint8_t report_id, uint32_t report_type,
-                                  uint32_t options, IOByteCount length,
-                                  const uint8_t *sample, unsigned sample_length)
+void kbd_enqueue_event(uint8_t type, uint8_t mods, uint16_t usage)
 {
-    const uint32_t call = __atomic_fetch_add(&gPogoTpDiagStats[9], 1u, __ATOMIC_RELAXED);
-    gPogoTpDiagStats[13] = report_id;
-    if (call < 32u) {
-        uint8_t *entry = &gPogoTpDiagSet[call * 16u];
-        unsigned i;
-        entry[0] = report_id;
-        entry[1] = (uint8_t)report_type;
-        entry[2] = (uint8_t)(options >> 8);
-        entry[3] = (uint8_t)(length > 255u ? 255u : length);
-        for (i = 0u; i < 8u; ++i) entry[4u + i] = i < sample_length ? sample[i] : 0u;
-        for (i = 0u; i < 4u; ++i) entry[12u + i] = 0u;
-    }
-    pogo_tp_diag_publish();
+    KbdInjectItem it = {};
+    it.type = type;
+    it.mods = mods;
+    it.usage = usage;
+    kbd_enqueue_item(it);
 }
 
+void kbd_enqueue_6kro(uint8_t mods, const uint8_t keys[6])
+{
+    KbdInjectItem it = {};
+    it.type = 6u;
+    it.mods = mods;
+    if (keys) memcpy(it.keys, keys, 6u);
+    kbd_enqueue_item(it);
+}
 uint8_t gLastTouch[TB710FU_HID_TOUCH_BYTES];
 uint8_t gLastKeys[TB710FU_HID_KEY_BYTES];
 uint8_t gLastPointer[TB710FU_HID_POINTER_BYTES];
@@ -343,97 +326,6 @@ volatile uint32_t gPenFrames = 0u;
 uint32_t gPenApproaches = 0u;
 volatile int32_t gPogoEnabled = 1;
 struct tb710fu_pogo_state gPogoState;
-struct tb710fu_pogo_led_state gPogoLed;
-IOLock *gPogoLedLock = nullptr;
-volatile uint32_t gPogoLedResyncPending = 0u;
-uint64_t now_ns(void);
-/* macOS routes physical Caps Lock to input-source switching and echoes an LED
- * Output report with Caps=0 (or no report). Keep the locally mirrored Caps bit
- * for this window; host LED updates outside it stay authoritative. */
-volatile uint64_t gPogoLedLocalToggleNs = 0u;
-#define TB710FU_POGO_LED_LOCAL_WINDOW_NS 1000000000ull
-
-static IOLock *pogo_led_lock(void)
-{
-    IOLock *lock = __atomic_load_n(&gPogoLedLock, __ATOMIC_ACQUIRE);
-    if (lock) return lock;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh) return nullptr;
-    IOLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gPogoLedLock, &expected, fresh, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        return fresh;
-    }
-    IOLockFree(fresh);
-    return expected;
-}
-
-static void pogo_led_note_host(uint8_t led)
-{
-    IOLock *lock = pogo_led_lock();
-    if (!lock) return;
-    const uint64_t now = now_ns();
-    const uint64_t toggled = __atomic_load_n(&gPogoLedLocalToggleNs, __ATOMIC_ACQUIRE);
-    const bool suppressCaps = toggled != 0u && now >= toggled &&
-                              (now - toggled) < TB710FU_POGO_LED_LOCAL_WINDOW_NS;
-    IOLockLock(lock);
-    if (suppressCaps) {
-        tb710fu_pogo_led_note_host_caps_suppressed(&gPogoLed);
-    } else {
-        tb710fu_pogo_led_note_host_caps(&gPogoLed,
-                                        (led & TB710FU_HID_KEYBOARD_LED_CAPS) != 0u);
-    }
-    IOLockUnlock(lock);
-}
-
-static void pogo_led_note_local_toggle(void)
-{
-    __atomic_store_n(&gPogoLedLocalToggleNs, now_ns(), __ATOMIC_RELEASE);
-    IOLock *lock = pogo_led_lock();
-    if (!lock) return;
-    IOLockLock(lock);
-    tb710fu_pogo_led_note_local_toggle(&gPogoLed);
-    IOLockUnlock(lock);
-}
-
-static void pogo_led_note_link_lost(void)
-{
-    IOLock *lock = pogo_led_lock();
-    if (!lock) return;
-    IOLockLock(lock);
-    tb710fu_pogo_led_note_link_lost(&gPogoLed);
-    IOLockUnlock(lock);
-}
-
-static void pogo_led_note_link_refresh(void)
-{
-    IOLock *lock = pogo_led_lock();
-    if (!lock) return;
-    IOLockLock(lock);
-    tb710fu_pogo_led_note_link_refresh(&gPogoLed);
-    IOLockUnlock(lock);
-}
-
-static int pogo_led_wants_send(uint8_t *desired_caps)
-{
-    IOLock *lock = pogo_led_lock();
-    int want = 0;
-    if (!lock) return 0;
-    IOLockLock(lock);
-    want = tb710fu_pogo_led_wants_send(&gPogoLed);
-    if (desired_caps) *desired_caps = gPogoLed.desired_caps;
-    IOLockUnlock(lock);
-    return want;
-}
-
-static void pogo_led_note_send(int ok)
-{
-    IOLock *lock = pogo_led_lock();
-    if (!lock) return;
-    IOLockLock(lock);
-    tb710fu_pogo_led_note_send(&gPogoLed, ok);
-    IOLockUnlock(lock);
-}
 uint32_t gPogoPadEpoch;
 uint32_t gPogoOptions;
 
@@ -452,6 +344,7 @@ uint32_t pogo_options(const opd2515_touch::GestureConfig &c)
     return pogo_pack_options(v, (uint16_t)c.threeSwipeThreshPx, (uint8_t)c.scrollStepPx);
 }
 
+uint32_t gTouchResume;
 
 /* Diagnostic counters for COM5 `input` command */
 volatile uint32_t gTouchFrames = 0u;
@@ -485,16 +378,9 @@ int gTouchFwAddonRc = -1;
 
 uint64_t now_ns(void)
 {
-    static uint32_t tbNumer = 0u;
-    static uint32_t tbDenom = 0u;
-    if (tbNumer == 0u || tbDenom == 0u) {
-        mach_timebase_info_data_t info = {};
-        clock_timebase_info(&info);
-        tbNumer = info.numer ? info.numer : 1u;
-        tbDenom = info.denom ? info.denom : 1u;
-    }
-    const uint64_t ticks = mach_absolute_time();
-    return (ticks / tbDenom) * tbNumer + ((ticks % tbDenom) * tbNumer) / tbDenom;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
 }
 
 void compute_display_container_uuid(char out[37])
@@ -715,15 +601,6 @@ constexpr unsigned kHidSlotNewVendorId  = 278u;
 constexpr unsigned kHidSlotNewProductId = 279u;
 constexpr unsigned kHidSlotGetReport    = 286u;
 constexpr unsigned kHidSlotSetReport    = 287u;
-/* Additional IOHIDDevice identity getters used by the native trackpad.  Their
- * slots were resolved from the same vtable table by hashing these mangled
- * names (see scripts/build-tb710fu-input.py NAMED_SLOTS). */
-constexpr unsigned kHidSlotNewTransportString    = 275u;
-constexpr unsigned kHidSlotNewManufacturerString = 276u;
-constexpr unsigned kHidSlotNewProductString      = 277u;
-constexpr unsigned kHidSlotNewVersionNumber      = 280u;
-constexpr unsigned kHidSlotNewSerialNumberString = 295u;
-constexpr unsigned kHidSlotNewLocationIDNumber   = 296u;
 
 uint32_t gAlsLastMlux = 50000u;
 uint32_t gAlsReportIntervalMs = 200u;
@@ -732,12 +609,6 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out);
 const OSMetaClass *hid_get_meta_class(const void *self);
 OSNumber *hid_new_vendor_id_number(const void *self);
 OSNumber *hid_new_product_id_number(const void *self);
-OSString *hid_new_transport_string(const void *self);
-OSString *hid_new_manufacturer_string(const void *self);
-OSString *hid_new_product_string(const void *self);
-OSString *hid_new_serial_number_string(const void *self);
-OSNumber *hid_new_version_number(const void *self);
-OSNumber *hid_new_location_id_number(const void *self);
 IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options);
 IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options);
 
@@ -785,24 +656,8 @@ bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
     install_hid_override(table, TB710FU_HID_SLOT_NEW_REPORT_DESC, (void *)&hid_new_report_descriptor);
     install_hid_override(table, kHidSlotNewVendorId, (void *)&hid_new_vendor_id_number);
     install_hid_override(table, kHidSlotNewProductId, (void *)&hid_new_product_id_number);
-    if (kind == kHidPogoTrackpad) {
-        /* The family publishes these values to both the device and its
-         * IOHIDInterface nubs.  The native trackpad personality matches the
-         * interface on Transport=FIFO, so returning the identity through the
-         * real getters is required in addition to the device properties. */
-        install_hid_override(table, kHidSlotNewTransportString, (void *)&hid_new_transport_string);
-        install_hid_override(table, kHidSlotNewManufacturerString, (void *)&hid_new_manufacturer_string);
-        install_hid_override(table, kHidSlotNewProductString, (void *)&hid_new_product_string);
-        install_hid_override(table, kHidSlotNewVersionNumber, (void *)&hid_new_version_number);
-        install_hid_override(table, kHidSlotNewSerialNumberString, (void *)&hid_new_serial_number_string);
-        install_hid_override(table, kHidSlotNewLocationIDNumber, (void *)&hid_new_location_id_number);
-    }
-    if (kind == kHidAls || kind == kHidPogoTrackpad) {
+    if (kind == kHidAls || kind == kHidTrackpad || kind == kHidTouchCtrl) {
         install_hid_override(table, kHidSlotGetReport, (void *)&hid_get_report);
-        install_hid_override(table, kHidSlotSetReport, (void *)&hid_set_report);
-    } else if (kind == kHidKeyboard) {
-        /* Only the LED output report is host-to-device; leave the family's
-         * getReport alone so input report reads keep their original path. */
         install_hid_override(table, kHidSlotSetReport, (void *)&hid_set_report);
     }
     {
@@ -824,8 +679,12 @@ bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
         gAccelVtableReady = true;
     } else if (kind == kHidPen) {
         gPenVtableReady = true;
-    } else if (kind == kHidPogoTrackpad) {
-        gPogoTrackpadVtableReady = true;
+    } else if (kind == kHidPogoMouse) {
+        gPogoMouseVtableReady = true;
+    } else if (kind == kHidTrackpad) {
+        gTrackpadVtableReady = true;
+    } else if (kind == kHidTouchCtrl) {
+        gTouchCtrlVtableReady = true;
     } else {
         gKeysVtableReady = true;
     }
@@ -850,6 +709,41 @@ IOReturn submit_report(::IOService *device, uint64_t *table, IOBufferMemoryDescr
     if (!function) return kIOReturnNotPermitted;
     return ((HidReportFunction)function)(device, report, 0u /* kIOHIDReportTypeInput */, 0u);
 }
+
+/* Standard 8-byte USB HID Boot Keyboard descriptor (modifier + reserved + 6 keys). */
+const uint8_t kKeyboardReportDescriptor[] = {
+    0x05u, 0x01u, /* Usage Page (Generic Desktop) */
+    0x09u, 0x06u, /* Usage (Keyboard) */
+    0xA1u, 0x01u, /* Collection (Application) */
+    0x05u, 0x07u, /*   Usage Page (Keyboard/Keypad) */
+    0x19u, 0xE0u, /*   Usage Minimum (Left Control) */
+    0x29u, 0xE7u, /*   Usage Maximum (Right GUI) */
+    0x15u, 0x00u, /*   Logical Minimum (0) */
+    0x25u, 0x01u, /*   Logical Maximum (1) */
+    0x75u, 0x01u, /*   Report Size (1) */
+    0x95u, 0x08u, /*   Report Count (8) */
+    0x81u, 0x02u, /*   Input (Data, Var, Abs) */
+    0x95u, 0x01u, /*   Report Count (1) */
+    0x75u, 0x08u, /*   Report Size (8) */
+    0x81u, 0x01u, /*   Input (Const) */
+    0x95u, 0x06u, /*   Report Count (6) */
+    0x75u, 0x08u, /*   Report Size (8) */
+    0x15u, 0x00u, /*   Logical Minimum (0) */
+    0x26u, 0xFFu, 0x00u, /* Logical Maximum (255) */
+    0x05u, 0x07u, /*   Usage Page (Keyboard/Keypad) */
+    0x19u, 0x00u, /*   Usage Minimum (0) */
+    0x2Au, 0xFFu, 0x00u, /* Usage Maximum (255) */
+    0x81u, 0x00u, /*   Input (Data, Array) */
+    0xC0u         /* End Collection */
+};
+
+const uint8_t kRelTrackpadDescriptor[] = {
+    OPD2515_REL_TRACKPAD_DESC
+};
+
+const uint8_t kVendorCtrlDescriptor[] = {
+    OPD2515_VENDOR_CTRL_WITH_KBD_DESC
+};
 
 /* USB HID Sensor Page (0x20) Ambient Light (0x41):
  * - Input (4 bytes): 32-bit unsigned Illuminance (0x04D1), Unit Exponent -3 (mlux -> lux).
@@ -919,8 +813,8 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
         descriptor = tb710fu_hid_keys_descriptor;
         length = tb710fu_hid_keys_descriptor_bytes;
     } else if ((const void *)self == (const void *)gKeyboardDevice) {
-        descriptor = tb710fu_hid_keyboard_descriptor;
-        length = tb710fu_hid_keyboard_descriptor_bytes;
+        descriptor = kKeyboardReportDescriptor;
+        length = (unsigned)sizeof(kKeyboardReportDescriptor);
     } else if ((const void *)self == (const void *)gAlsDevice) {
         descriptor = kAlsReportDescriptor;
         length = (unsigned)sizeof(kAlsReportDescriptor);
@@ -930,9 +824,15 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
     } else if ((const void *)self == (const void *)gPenDevice) {
         descriptor = tb710fu_hid_pen_descriptor;
         length = tb710fu_hid_pen_descriptor_bytes;
-    } else if ((const void *)self == (const void *)gPogoTrackpadDevice) {
-        descriptor = tb710fu_pogo_tp_descriptor;
-        length = (unsigned)tb710fu_pogo_tp_descriptor_bytes;
+    } else if ((const void *)self == (const void *)gPogoMouseDevice) {
+        descriptor = tb710fu_hid_pogo_mouse_descriptor;
+        length = tb710fu_hid_pogo_mouse_descriptor_bytes;
+    } else if ((const void *)self == (const void *)gTrackpadDevice) {
+        descriptor = kRelTrackpadDescriptor;
+        length = (unsigned)sizeof(kRelTrackpadDescriptor);
+    } else if ((const void *)self == (const void *)gTouchCtrlDevice) {
+        descriptor = kVendorCtrlDescriptor;
+        length = (unsigned)sizeof(kVendorCtrlDescriptor);
     } else {
         return kIOReturnNotAttached;
     }
@@ -945,70 +845,58 @@ OSNumber *hid_new_vendor_id_number(const void *self)
     uint32_t vid = 0x17EFu;
     if ((const void *)self == (const void *)gAlsDevice) {
         vid = 0x05ACu;
-    } else if ((const void *)self == (const void *)gPogoTrackpadDevice) {
-        vid = 0x0u;
+    } else if ((const void *)self == (const void *)gTrackpadDevice ||
+               (const void *)self == (const void *)gTouchCtrlDevice) {
+        vid = 0x27C6u;
     }
     return OSNumber::withNumber(vid, 32);
 }
 
-OSString *hid_new_transport_string(const void *)
-{
-    return OSString::withCString("FIFO");
-}
-
-OSString *hid_new_manufacturer_string(const void *)
-{
-    return OSString::withCString("Apple Inc.");
-}
-
-OSString *hid_new_product_string(const void *)
-{
-    return OSString::withCString("Apple Internal Keyboard / Trackpad");
-}
-
-OSString *hid_new_serial_number_string(const void *)
-{
-    return OSString::withCString("TB710FU Built-in Trackpad");
-}
-
-OSNumber *hid_new_version_number(const void *)
-{
-    return OSNumber::withNumber(0x0804u, 32);
-}
-
-OSNumber *hid_new_location_id_number(const void *)
-{
-    return OSNumber::withNumber(0x14400000u, 32);
-}
+void touch_apply_mode_change(uint32_t mode, const char *source);
 
 IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options)
 {
     if (!report) return kIOReturnBadArgument;
-    if ((const void *)self == (const void *)gPogoTrackpadDevice) {
-        uint8_t answer[160];
-        size_t answer_length = 0u;
-        const uint8_t report_id = (uint8_t)(options & 0xffu);
-        pogo_tp_diag_note_get(report_id, reportType, options, report->getLength());
-        const int found = tb710fu_pogo_tp_get_report(report_id,
-                                                     gPogoTrackpadGetReply,
-                                                     gPogoTrackpadGetReplyLength,
-                                                     answer, sizeof(answer),
-                                                     &answer_length);
-        if (!found || answer_length == 0u) {
-            /* _cacheDeviceProperties skips optional reports such as 0xDB on
-             * kIOReturnUnsupported and falls back to the individual feature
-             * reports.  Returning success without data is never safe. */
-            return kIOReturnUnsupported;
-        }
-        if (IOBufferMemoryDescriptor *buf =
-                OSDynamicCast(IOBufferMemoryDescriptor, report)) {
-            if (buf->getCapacity() < (IOByteCount)answer_length) return kIOReturnNoSpace;
-            buf->setLength((IOByteCount)answer_length);
-        } else if (answer_length > (size_t)report->getLength()) {
+    if ((const void *)self == (const void *)gTrackpadDevice ||
+        (const void *)self == (const void *)gTouchCtrlDevice) {
+        if (reportType != 2u /* kIOHIDReportTypeFeature */) return kIOReturnUnsupported;
+        const uint8_t id = (uint8_t)(options & 0xffu);
+        if (id == opd2515_touch::kTouchCtrlReportId && gBuf) {
+            uint8_t pkt[opd2515_touch::kTouchCtrlReportLen] = {};
+            const uint32_t mode = __atomic_load_n(&gTouchActiveMode, __ATOMIC_ACQUIRE);
+            const uint32_t seq  = __atomic_load_n(&gTouchModeSeq, __ATOMIC_ACQUIRE);
+            opd2515_touch::GestureConfig cfg = gBuf->activeCfg;
+            cfg.imuValid = false;
+            cfg.imuOrient = 0u;
+            opd2515_touch::encodeTouchControlReport(
+                mode, seq, cfg,
+                opd2515_touch::kCtrlApplyMode | opd2515_touch::kCtrlApplyConfig | opd2515_touch::kCtrlApplyRotation,
+                pkt);
+            const IOByteCount cap = report->getLength();
+            if (cap >= sizeof(pkt)) {
+                return report->writeBytes(0, pkt, sizeof(pkt)) == sizeof(pkt) ? kIOReturnSuccess : kIOReturnNoSpace;
+            }
+            if (cap == sizeof(pkt) - 1u) {
+                return report->writeBytes(0, pkt + 1, sizeof(pkt) - 1u) == sizeof(pkt) - 1u ? kIOReturnSuccess : kIOReturnNoSpace;
+            }
             return kIOReturnNoSpace;
         }
-        return report->writeBytes(0, answer, (IOByteCount)answer_length) ==
-               (IOByteCount)answer_length ? kIOReturnSuccess : kIOReturnNoSpace;
+        if ((const void *)self == (const void *)gTouchCtrlDevice && id == opd2515_kbd::kKbdInjectReportId) {
+            uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {};
+            uint8_t keys[opd2515_kbd::kKbdMaxKeys] = {};
+            const uint8_t mods = (uint8_t)(__atomic_load_n(&gKbdActiveMods, __ATOMIC_ACQUIRE) & 0xffu);
+            opd2515_kbd::unpackKeys6(__atomic_load_n(&gKbdActiveKeysPacked, __ATOMIC_ACQUIRE), keys);
+            opd2515_kbd::encodeKbdSetKeyState(mods, keys, opd2515_kbd::kKbdMaxKeys, pkt);
+            const IOByteCount cap = report->getLength();
+            if (cap >= sizeof(pkt)) {
+                return report->writeBytes(0, pkt, sizeof(pkt)) == sizeof(pkt) ? kIOReturnSuccess : kIOReturnNoSpace;
+            }
+            if (cap == sizeof(pkt) - 1u) {
+                return report->writeBytes(0, pkt + 1, sizeof(pkt) - 1u) == sizeof(pkt) - 1u ? kIOReturnSuccess : kIOReturnNoSpace;
+            }
+            return kIOReturnNoSpace;
+        }
+        return kIOReturnUnsupported;
     }
     if ((const void *)self != (const void *)gAlsDevice) return kIOReturnUnsupported;
     if (reportType == 2u /* kIOHIDReportTypeFeature */) {
@@ -1039,38 +927,48 @@ IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t r
 
 IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options)
 {
-    if ((const void *)self == (const void *)gPogoTrackpadDevice) {
-        if (!report) return kIOReturnBadArgument;
-        const uint8_t report_id = (uint8_t)(options & 0xffu);
-        {
-            uint8_t sample[8] = {};
-            const IOByteCount available = report->getLength();
-            const IOByteCount take = available < (IOByteCount)sizeof(sample)
-                                         ? available : (IOByteCount)sizeof(sample);
-            if (take != 0u) (void)report->readBytes(0, sample, take);
-            pogo_tp_diag_note_set(report_id, reportType, options, available,
-                                  sample, (unsigned)take);
+    if ((const void *)self == (const void *)gTrackpadDevice ||
+        (const void *)self == (const void *)gTouchCtrlDevice) {
+        if (!report || reportType != 2u /* kIOHIDReportTypeFeature */) return kIOReturnUnsupported;
+        const uint8_t id = (uint8_t)(options & 0xffu);
+        if ((const void *)self == (const void *)gTouchCtrlDevice && id == opd2515_kbd::kKbdInjectReportId) {
+            uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {};
+            const IOByteCount len = report->getLength();
+            if (len >= sizeof(pkt)) {
+                if (report->readBytes(0, pkt, sizeof(pkt)) != sizeof(pkt)) return kIOReturnBadArgument;
+            } else if (len == sizeof(pkt) - 1u) {
+                pkt[0] = opd2515_kbd::kKbdInjectReportId;
+                if (report->readBytes(0, pkt + 1, sizeof(pkt) - 1u) != sizeof(pkt) - 1u) return kIOReturnBadArgument;
+            } else {
+                return kIOReturnBadArgument;
+            }
+            opd2515_kbd::KbdInjectDecoded dec = {};
+            if (!opd2515_kbd::decodeKbdInjectReport(pkt, dec)) return kIOReturnBadArgument;
+            __atomic_add_fetch(&gKbdInjectCount, 1u, __ATOMIC_RELAXED);
+            switch (dec.op) {
+                case opd2515_kbd::kKbdOpSetKeyState:
+                    kbd_enqueue_6kro(dec.mods, dec.keys);
+                    return kIOReturnSuccess;
+                case opd2515_kbd::kKbdOpClearAll:
+                    kbd_enqueue_event(7u, 0u, 0u);
+                    return kIOReturnSuccess;
+                case opd2515_kbd::kKbdOpSetDirectRect: {
+                    const uint64_t packed = opd2515_kbd::packDirectRect(dec.rect);
+                    if (dec.rectFlags & opd2515_kbd::kKbdRectFlagSecondary) {
+                        __atomic_store_n(&gKbdDirectRect2Packed, packed, __ATOMIC_RELEASE);
+                    } else {
+                        __atomic_store_n(&gKbdDirectRectPacked, packed, __ATOMIC_RELEASE);
+                        if (packed == 0ULL) __atomic_store_n(&gKbdDirectRect2Packed, 0ULL, __ATOMIC_RELEASE);
+                    }
+                    return kIOReturnSuccess;
+                }
+                case opd2515_kbd::kKbdOpConsumerTap:
+                    return kIOReturnSuccess;
+                default:
+                    return kIOReturnBadArgument;
+            }
         }
-        if (report_id != 0x01u) return kIOReturnSuccess;
-        const IOByteCount length = report->getLength();
-        uint8_t request[128];
-        const IOByteCount take = length < (IOByteCount)sizeof(request)
-                                     ? length : (IOByteCount)sizeof(request);
-        if (take < 2u) return kIOReturnBadArgument;
-        if (report->readBytes(0, request, take) != take) return kIOReturnBadArgument;
-        {
-            size_t reply_length = 0u;
-            const int built = tb710fu_pogo_tp_make_reply(request, (size_t)take,
-                                                         gPogoTrackpadGetReply,
-                                                         sizeof(gPogoTrackpadGetReply),
-                                                         &reply_length);
-            gPogoTrackpadGetReplyLength = built ? reply_length : 0u;
-            gPogoTrackpadGetReplyValid = true;
-        }
-        return kIOReturnSuccess;
-    }
-    if ((const void *)self == (const void *)gTouchCtrlDevice && gBuf) {
-        {
+        if (id == opd2515_touch::kTouchCtrlReportId && gBuf) {
             uint8_t pkt[opd2515_touch::kTouchCtrlReportLen] = {};
             const IOByteCount len = report->getLength();
             if (len >= sizeof(pkt)) {
@@ -1094,19 +992,9 @@ IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t r
             if ((dec.applyMask & opd2515_touch::kCtrlApplyMode) != 0u) {
                 touch_apply_mode_change(dec.mode, "hid");
             }
+            return kIOReturnSuccess;
         }
-        return kIOReturnSuccess;
-    }
-    if ((const void *)self == (const void *)gKeyboardDevice) {
-        /* Host LED Output is authoritative outside the 1s local-toggle
-         * window; within that window its immediate Caps=0 input-source
-         * echo is ignored while the physical key edge sets the indicator. */
-        if (!report || reportType != 1u /* kIOHIDReportTypeOutput */) return kIOReturnUnsupported;
-        if (report->getLength() < 1u) return kIOReturnBadArgument;
-        uint8_t led = 0u;
-        if (report->readBytes(0, &led, 1u) != 1u) return kIOReturnBadArgument;
-        pogo_led_note_host(led);
-        return kIOReturnSuccess;
+        return kIOReturnUnsupported;
     }
     if ((const void *)self != (const void *)gAlsDevice) return kIOReturnUnsupported;
     if (report && reportType == 2u /* kIOHIDReportTypeFeature */ && report->getLength() >= 5u) {
@@ -1137,8 +1025,12 @@ OSNumber *hid_new_product_id_number(const void *self)
         pid = 0x0006u;
     } else if ((const void *)self == (const void *)gPenDevice) {
         pid = 0x0007u;
-    } else if ((const void *)self == (const void *)gPogoTrackpadDevice) {
-        pid = 0x0u;
+    } else if ((const void *)self == (const void *)gPogoMouseDevice) {
+        pid = 0x61BAu;
+    } else if ((const void *)self == (const void *)gTrackpadDevice) {
+        pid = 0x9968u;
+    } else if ((const void *)self == (const void *)gTouchCtrlDevice) {
+        pid = 0x9969u;
     }
     return OSNumber::withNumber(pid, 32);
 }
@@ -1289,35 +1181,13 @@ const OSMetaClass *ensure_hid_metaclass()
         device->setProperty("DisplayIntegrated", kOSBooleanTrue);
         device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
     }
-    if (kind == kHidPogoTrackpad) {
-        /* Present the Pogo panel as an Apple embedded trackpad so the
-         * AppleMultitouchTrackpadHIDEventDriver personality matches and the
-         * native multitouch stack owns pointer motion, scroll physics,
-         * inertia, taps and multi-finger gestures.  macOS 27.3 keys that
-         * personality on DeviceUsagePairs (Mouse), Transport=FIFO,
-         * TrackpadEmbedded, MTEventSource and the platform ModelNumber.
-         * HIDDefaultBehavior is deliberately absent: it routes the interface
-         * to the generic AppleUserHIDEventDriver, which does not parse the
-         * extended trackpad report. */
-        device->setProperty("Product", "Apple Internal Keyboard / Trackpad");
-        device->setProperty("Manufacturer", "Apple Inc.");
-        device->setProperty("SerialNumber", "TB710FU Built-in Trackpad");
-        device->setProperty("Transport", "FIFO");
-        device->setProperty("ModelNumber", "Mac14,6");
-        device->setProperty("TrackpadEmbedded", kOSBooleanTrue);
-        device->setProperty("MTEventSource", kOSBooleanTrue);
-        device->setProperty("VersionNumber", 0x0804, 32);
-        device->setProperty("LocationID", 0x14400000u, 32);
-        device->setProperty("VendorID", (uint64_t)0, 32);
-        device->setProperty("ProductID", (uint64_t)0, 32);
-    }
     device->setProperty("PrimaryUsagePage", usage_page, 32);
     device->setProperty("PrimaryUsage", usage, 32);
     device->setProperty("Built-In", kOSBooleanTrue);
     /* The generic event personality: without it the family creates the
      * interface but no event service, and nothing reaches WindowServer.
      * Omit on ALS so AppleUSBALSService (AppleHIDALSService.kext) claims it. */
-    if (kind != kHidAls && kind != kHidPogoTrackpad) {
+    if (kind != kHidAls && kind != kHidTouchCtrl) {
         device->setProperty("HIDDefaultBehavior", kOSBooleanTrue);
     }
     return device;
@@ -1706,638 +1576,20 @@ void pen_input(const uint8_t *report, size_t bytes)
     }
 }
 
-void pogo_trackpad_submit(const struct tb710fu_pogo_tp_report *report)
+void pogo_mouse_submit(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int8_t pan = 0)
 {
-    if (!report || report->length == 0u || report->length > TB710FU_MT2_REPORT_MAX) return;
-    if (!gPogoTrackpadReport || !gPogoTrackpadVtableReady || !gPogoTrackpadDevice) return;
+    uint8_t report[TB710FU_HID_POGO_MOUSE_BYTES];
+    if (!gPogoMouseReport || !gPogoMouseVtableReady || !gPogoMouseDevice) return;
+    if (tb710fu_hid_pogo_mouse_report(buttons, dx, dy, wheel, pan, report, sizeof(report)) == 0u) return;
     note_hid_interaction();
-    const uint32_t call = __atomic_add_fetch(&gPogoTpDiagStats[0], 1u, __ATOMIC_RELAXED);
-    const IOReturn result = submit_report(gPogoTrackpadDevice, gBuf->pogoTrackpadVtable,
-                                          gPogoTrackpadReport, report->bytes, report->length);
-    gPogoTpDiagStats[3] = (uint32_t)result;
-    gPogoTpDiagStats[4] = report->length;
-    gPogoTpDiagStats[5] = report->bytes[1];
-    gPogoTpDiagStats[6] = report->bytes[7];
-    gPogoTpDiagStats[7] = report->length > 15u ? report->bytes[15] : 0u;
-    {
-        /* Diagnostics: raw ticks, both ns conversions, and the full 21-bit
-         * timestamp in the report.  Slots 10/11/13/15 are otherwise unused on
-         * the trackpad (setReport diagnostics are zero for this interface). */
-        const uint64_t tickNow = mach_absolute_time();
-        uint64_t oldNs = 0u;
-        absolutetime_to_nanoseconds(tickNow, &oldNs);
-        gPogoTpDiagStats[10] = (uint32_t)tickNow;
-        gPogoTpDiagStats[11] = (uint32_t)now_ns();
-        gPogoTpDiagStats[13] = (uint32_t)oldNs;
-        gPogoTpDiagStats[15] =
-            (((uint32_t)report->bytes[1] | ((uint32_t)report->bytes[2] << 8) |
-              ((uint32_t)report->bytes[3] << 16)) >> 3);
-    }
-    if (result == kIOReturnSuccess) {
-        __atomic_add_fetch(&gPogoTpDiagStats[1], 1u, __ATOMIC_RELAXED);
-    } else {
-        __atomic_add_fetch(&gPogoTpDiagStats[2], 1u, __ATOMIC_RELAXED);
-    }
-    if (call <= 8u || (call & 0xFu) == 0u || result != kIOReturnSuccess)
-        pogo_tp_diag_publish(call);
-}
-
-static const char kMacMtpDefaultMultitouchXml[] =
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-    "<plist version=\"1.0\">\n"
-    "<dict>\n"
-    "	<key>ActuationSupported</key>\n"
-    "	<false/>\n"
-    "	<key>ForceSupported</key>\n"
-    "	<false/>\n"
-    "	<key>HIDAccelCurves</key>\n"
-    "	<array>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>65536</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>0</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>484966</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>1376256</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>5243</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>64881</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>32768</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>8192</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>478413</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>1310720</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>6554</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>64225</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>43254</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>32768</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>471859</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>1245184</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>7864</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>62915</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>54395</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>45056</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>465306</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>1179648</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>9830</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>61604</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>65536</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>57344</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>458752</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>1114112</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>11796</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>60293</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>75366</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>65536</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>458752</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>1048576</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>13763</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>58327</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>85197</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>98304</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>458752</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>983040</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>15729</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>56361</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>95027</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>131072</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>458752</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>917504</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>18350</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>54395</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>108790</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>163840</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>458752</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>851968</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainCubic</key>\n"
-    "			<integer>23593</integer>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>65536</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>123208</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>196608</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>458752</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "	</array>\n"
-    "	<key>HIDPointerAccelerationTable</key>\n"
-    "	<data>\n"
-    "	AACAAFVTQioABwAAAAAAAgAEAAAABAAAABAAAAAQAAAAACAAAA0AAIAAAACAAAABQAAA\n"
-    "	AYAAAAIAAAAC4AAAAwAAAATgAAAEAAAAB0AAAAUAAAAKAAAABgAAAA1AAAAIAAAAFgAA\n"
-    "	AArAAAAjAAAADQAAAC8AAAAOwAAAOMAAABBAAABBAAAAEcAAAEjAAAAAUAAADwAAgAAA\n"
-    "	AIAAAAEAAAABQAAAAYAAAAJAAAACAAAAA4AAAAKAAAAE4AAAAwAAAAZgAAAEAAAACgAA\n"
-    "	AAUAAAAOQAAABgAAABNAAAAIAAAAHsAAAArAAAAuwAAADQAAADyAAAAOwAAARwAAABBA\n"
-    "	AABPwAAAEcAAAFiAAAAAgAAADwAAgAAAAIAAAAEAAAABYAAAAYAAAAKgAAACAAAABEAA\n"
-    "	AAKAAAAGAAAAAwAAAAgAAAAEAAAADQAAAAUAAAASwAAABgAAABkAAAAIAAAAKAAAAArA\n"
-    "	AAA7wAAADQAAAEuAAAAOwAAAV0AAABBAAABgQAAAEcAAAGkAAAAAsAAADwAAgAAAAIAA\n"
-    "	AAEAAAABoAAAAYAAAAMAAAACAAAABQAAAAKAAAAHQAAAAwAAAAnAAAAEAAAAEEAAAAUA\n"
-    "	AAAXgAAABgAAAB/AAAAIAAAAMgAAAArAAABKAAAADQAAAFyAAAAOwAAAaQAAABBAAABy\n"
-    "	wAAAEcAAAHrAAAAA4AAADwAAgAAAAKAAAAEAAAABwAAAAYAAAANgAAACAAAABeAAAAKA\n"
-    "	AAAIoAAAAwAAAAvAAAAEAAAAE8AAAAUAAAAdQAAABgAAACfAAAAIAAAAPcAAAArAAABZ\n"
-    "	AAAADQAAAG3AAAAOwAAAe0AAABBAAACFQAAAEcAAAIxAAAABAAAADwAAgAAAAMAAAAEA\n"
-    "	AAACAAAAAYAAAAPgAAACAAAABsAAAAKAAAAKQAAAAwAAAA5gAAAEAAAAGMAAAAUAAAAk\n"
-    "	wAAABgAAADLAAAAIAAAATUAAAArAAABugAAADQAAAIMAAAAOwAAAj0AAABBAAACXAAAA\n"
-    "	EcAAAJxA\n"
-    "	</data>\n"
-    "	<key>HIDPointerAccelerationType</key>\n"
-    "	<string>HIDTrackpadAcceleration</string>\n"
-    "	<key>HIDPointerReportRate</key>\n"
-    "	<integer>120</integer>\n"
-    "	<key>HIDScrollAccelCurves</key>\n"
-    "	<array>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>65536</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>0</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>393216</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>62259</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>39322</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>8192</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>406323</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>58982</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>58982</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>32768</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>419430</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>55706</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>78643</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>45056</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>432538</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>52429</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>91750</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>57344</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>445645</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>49152</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>104858</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>65536</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>458752</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>45875</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>117965</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>98304</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>471859</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>42598</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>131072</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>131072</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>484966</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>39322</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>144179</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>163840</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>498074</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "		<dict>\n"
-    "			<key>HIDAccelGainLinear</key>\n"
-    "			<integer>36045</integer>\n"
-    "			<key>HIDAccelGainParabolic</key>\n"
-    "			<integer>157286</integer>\n"
-    "			<key>HIDAccelIndex</key>\n"
-    "			<integer>196608</integer>\n"
-    "			<key>HIDAccelTangentSpeedLinear</key>\n"
-    "			<integer>511181</integer>\n"
-    "			<key>HIDAccelTangentSpeedParabolicRoot</key>\n"
-    "			<integer>786432</integer>\n"
-    "		</dict>\n"
-    "	</array>\n"
-    "	<key>HIDScrollAccelerationTable</key>\n"
-    "	<data>\n"
-    "	AACAAFVTQioABwAAAAAAAQABAAAAAQAAAAAgAAAQAABxOwAATOMAAwAAAAdgAAAEwAAA\n"
-    "	DoAAAAbxSgAX6V4ACVeCACMQWgALZ6EALBF7AA2N1AA03ToAD36aADvQuAASWKAARl01\n"
-    "	ABUAAABO2dgAF8AAAFXK7QAas+UAW2FQAB2QAABe0qoAIL75AGEgywAkLXsAYnXvACew\n"
-    "	AABjRl8AAIAAABMAAHE7AABWfwABAAAAAuAAAAIAAAAJYAAAAwAAABIAAAAEwAAAIMAA\n"
-    "	AAaAAAAwgAAACGp5AEH9tgAK7bUAV4ZuAA0B2ABrPTkADv1/AIEEcAAQy5gAkdRWABJo\n"
-    "	uQCe3VAAE+c/AKikCgAXAucAtn2SABot3ADARE4AHVjQAMX4OgAg35IAytuYACQ4bgDO\n"
-    "	7mUAJ6CXANIwowAAsAAAFAAAcTsAAGFOAADAAAABwAAAAQAAAANgAAACAAAADCAAAAMA\n"
-    "	AAAW4AAABMAAACnAAAAGQAAAOsAAAAfOggBP7OcACgWAAGo8rgAL658AhMCkAA2RCwCf\n"
-    "	R+EADzjIALWDbwAQ/k8AxqbEABLNUQDUeCMAFepmAOTKxwAZoVYA8qFmAB1CvwD7fXwA\n"
-    "	IQuCAQFpdAAkS20BBVKIACegAAEIK4wAAOAAABQAAHE7AABtdwAAwAAAAeAAAAEAAAAD\n"
-    "	4AAAAgAAAA6AAAADAAAAHEAAAATAAAA0AAAABgAAAEdAAAAHN4wAXL7hAAkAAACAwAAA\n"
-    "	CoAAAKGAAAALz7IAvU7UAA01yQDadikADvtPAPKF4gARLu4BCSWiABUlDwEfV8QAGT9o\n"
-    "	ASzRKgAdChkBNQrGACDz5QE6cR4AJEARAT3XdgAnn1YBQMHWAABQAAATAABxOwAAS7AA\n"
-    "	AQAAAAJgAAACAAAABuAAAAMAAAAMYAAABMAAABcAAAAGwAAAJAAAAAkAAAAyAAAACz1u\n"
-    "	AEFngAANcE8AUMGhAA+sTQBgSTMAEagdAG5NTAATT9YAd9WQABTQfgB+26MAF3odAIbY\n"
-    "	XQAagocAjp+lAB2J6QCTvnkAIN/yAJdcWwAkO0IAmYu9ACegOACacdcAAQAAABUAAHE7\n"
-    "	AABWfwAAwAAAAiAAAAEAAAAEgAAAAYAAAAqAAAACAAAAEaAAAAMAAAAhgAAABMAAAD6A\n"
-    "	AAAFwAAAVEAAAAbAAABrAAAACAAAAIxAAAAJAAAAqYAAAApAAADKwAAAC8AAAPTAAAAN\n"
-    "	wAABJAAAABAAAAFEn9IAFEAAAV49zAAZAAABbrsYABzQAAFz78AAIOAAAXhvwAAkIAAB\n"
-    "	em/AACegAAF8JGg=\n"
-    "	</data>\n"
-    "	<key>HIDScrollAccelerationType</key>\n"
-    "	<string>HIDTrackpadScrollAcceleration</string>\n"
-    "	<key>HIDScrollResolution</key>\n"
-    "	<integer>26214400</integer>\n"
-    "	<key>HIDScrollResolutionX</key>\n"
-    "	<integer>26214400</integer>\n"
-    "	<key>HIDScrollResolutionY</key>\n"
-    "	<integer>26214400</integer>\n"
-    "	<key>HIDScrollResolutionZ</key>\n"
-    "	<integer>26214400</integer>\n"
-    "	<key>HIDServiceSupport</key>\n"
-    "	<true/>\n"
-    "	<key>HSTouchHIDService</key>\n"
-    "	<true/>\n"
-    "	<key>MT Built-In</key>\n"
-    "	<true/>\n"
-    "	<key>MTHIDDevice</key>\n"
-    "	<true/>\n"
-    "	<key>MTPowerStatsDisable</key>\n"
-    "	<true/>\n"
-    "	<key>SupportsGestureScrolling</key>\n"
-    "	<true/>\n"
-    "	<key>SupportsSilentClick</key>\n"
-    "	<false/>\n"
-    "	<key>TrackpadFourFingerGestures</key>\n"
-    "	<true/>\n"
-    "	<key>TrackpadMomentumScroll</key>\n"
-    "	<true/>\n"
-    "	<key>TrackpadSecondaryClickCorners</key>\n"
-    "	<true/>\n"
-    "	<key>TrackpadThreeFingerDrag</key>\n"
-    "	<true/>\n"
-    "	<key>parser-options</key>\n"
-    "	<integer>39</integer>\n"
-    "	<key>parser-type</key>\n"
-    "	<integer>1000</integer>\n"
-    "</dict>\n"
-    "</plist>\n";
-
-static void pogo_personality_set_string(OSDictionary *dict, const char *key,
-                                        const char *text)
-{
-    OSString *value = OSString::withCString(text);
-    if (!value) return;
-    dict->setObject(key, value);
-    value->release();
-}
-
-static void pogo_personality_set_number(OSDictionary *dict, const char *key,
-                                        uint64_t number)
-{
-    OSNumber *value = OSNumber::withNumber(number, 32);
-    if (!value) return;
-    dict->setObject(key, value);
-    value->release();
-}
-
-/* Clone an acceleration curve array and scale its gain coefficients by
- * precomputed 16.16 degree-root multipliers.  IOHIDParametricAcceleration
- * evaluates (gain * v)^degree, so scaling each degree-d gain by m^(1/d)
- * multiplies output by m at every speed while preserving curve shape. */
-static OSArray *pogo_make_scaled_curves(const OSDictionary *mp, const char *srcKey,
-                                        uint32_t fL, uint32_t fP,
-                                        uint32_t fC, uint32_t fQ)
-{
-    const OSArray *src = OSDynamicCast(OSArray, mp->getObject(srcKey));
-    if (!src) return nullptr;
-    OSArray *out = OSArray::withCapacity(src->getCount());
-    if (!out) return nullptr;
-    static const char *const kPassthroughKeys[] = {
-        "HIDAccelIndex", "HIDAccelTangentSpeedLinear",
-        "HIDAccelTangentSpeedParabolicRoot"
-    };
-    struct GainSpec { const char *key; uint32_t mult16; };
-    const GainSpec gains[] = {
-        {"HIDAccelGainLinear", fL},
-        {"HIDAccelGainParabolic", fP},
-        {"HIDAccelGainCubic", fC},
-        {"HIDAccelGainQuartic", fQ}
-    };
-    for (unsigned int i = 0; i < src->getCount(); ++i) {
-        const OSDictionary *entry =
-            OSDynamicCast(OSDictionary, src->getObject(i));
-        if (!entry) continue;
-        OSDictionary *copy = OSDictionary::withCapacity(8);
-        if (!copy) continue;
-        for (unsigned int k = 0;
-             k < sizeof(kPassthroughKeys) / sizeof(kPassthroughKeys[0]); ++k) {
-            OSObject *v = entry->getObject(kPassthroughKeys[k]);
-            if (v) copy->setObject(kPassthroughKeys[k], v);
-        }
-        for (unsigned int k = 0; k < sizeof(gains) / sizeof(gains[0]); ++k) {
-            const OSNumber *num = OSDynamicCast(
-                OSNumber, entry->getObject(gains[k].key));
-            if (!num) continue;
-            pogo_personality_set_number(
-                copy, gains[k].key,
-                tb710fu_pogo_tp_scale_gain(num->unsigned32BitValue(),
-                                           gains[k].mult16));
-        }
-        out->setObject(copy);
-        copy->release();
-    }
-    return out;
-}
-
-static bool pogo_install_trackpad_personality()
-{
-    /* Mirror AppleTopCaseDriverV2.kext's official "Mac MTP MT - Mac14,6" /
-     * "Mac MTP MT - TopCase - MTP" personality verbatim (the bundle that owns
-     * the embedded FIFO MT parser is com.apple.driver.AppleTopCaseHIDEventDriver,
-     * NOT com.apple.driver.AppleMultitouchDriver).  Its DefaultMultitouchProperties
-     * select parser-type 1000 (MTCompactV7, report 0x31) with BuildAMDAtStart and
-     * HIDServiceSupport=false.  A previously bare-bones personality on the
-     * MultitouchDriver bundle left the class in generic HID-event-service mode
-     * (SupportedHIDEventMask=0x20000), which dropped all 0x02/0x31 contacts. */
-    OSDictionary *personality = OSDictionary::withCapacity(32);
-    OSDictionary *mp = OSDictionary::withCapacity(32);
-    OSDictionary *usagePair = OSDictionary::withCapacity(2);
-    OSArray *usagePairs = OSArray::withCapacity(1);
-    OSArray *productIDs = OSArray::withCapacity(1);
-    OSDictionary *pluginTypes = OSDictionary::withCapacity(1);
-    OSArray *array = OSArray::withCapacity(1);
-    bool added = false;
-
-    if (!personality || !mp || !usagePair || !usagePairs || !productIDs ||
-        !pluginTypes || !array) {
-        if (personality) personality->release();
-        if (mp) mp->release();
-        if (usagePair) usagePair->release();
-        if (usagePairs) usagePairs->release();
-        if (productIDs) productIDs->release();
-        if (pluginTypes) pluginTypes->release();
-        if (array) array->release();
-        return false;
-    }
-    pogo_personality_set_string(personality, "CFBundleIdentifier",
-                                "com.apple.driver.AppleTopCaseHIDEventDriver");
-    pogo_personality_set_string(personality, "IOClass",
-                                "AppleMultitouchTrackpadHIDEventDriver");
-    pogo_personality_set_string(personality, "IOProviderClass", "IOHIDInterface");
-    pogo_personality_set_number(personality, "IOProbeScore", 9999u);
-    pogo_personality_set_string(personality, "Transport", "FIFO");
-    pogo_personality_set_string(personality, "ModelNumber", "Mac14,6");
-    /* Keep Apple's 400dpi scroll resolution.  Lowering this to 32dpi made
-     * normal two-finger gestures far too fast even after curve reduction. */
-    pogo_personality_set_number(personality, "HIDScrollResolution", 26214400u);
-    pogo_personality_set_number(personality, "HIDScrollResolutionX", 26214400u);
-    pogo_personality_set_number(personality, "HIDScrollResolutionY", 26214400u);
-    pogo_personality_set_number(personality, "HIDScrollResolutionZ", 26214400u);
-    pogo_personality_set_string(personality, "HIDPointerAccelerationType",
-                                "HIDTrackpadAcceleration");
-    pogo_personality_set_string(personality, "HIDScrollAccelerationType",
-                                "HIDTrackpadScrollAcceleration");
-    pogo_personality_set_number(personality, "ApplePreferenceCapability", 2u);
-    pogo_personality_set_string(personality, "ApplePreferenceIdentifier",
-                                "com.apple.AppleMultitouchTrackpad");
-    personality->setObject("TrackpadEmbedded", kOSBooleanTrue);
-    personality->setObject("MTEventSource", kOSBooleanTrue);
-    personality->setObject("BuildAMDAtStart", kOSBooleanTrue);
-    personality->setObject("BuildAMDWithMTInit", kOSBooleanFalse);
-    personality->setObject("SupportReportInfo", kOSBooleanFalse);
-    personality->setObject("HIDServiceSupport", kOSBooleanFalse);
-    personality->setObject("UnleashUnsupported", kOSBooleanTrue);
-    personality->setObject("DoReportIntervalHack", kOSBooleanTrue);
-    personality->setObject("HIDDisallowRemappingOfPrimaryClick", kOSBooleanTrue);
-
-    /* DeviceUsagePairs = [{ DeviceUsagePage: 1, DeviceUsage: 2 }] */
-    pogo_personality_set_number(usagePair, "DeviceUsagePage", 1u);
-    pogo_personality_set_number(usagePair, "DeviceUsage", 2u);
-    usagePairs->setObject(usagePair);
-    personality->setObject("DeviceUsagePairs", usagePairs);
-
-
-    /* Full official DefaultMultitouchProperties from AppleTopCaseDriverV2's
-     * "Mac MTP MT - Mac14,6" personality: includes all 10 HIDAccelCurves and
-     * 10 HIDScrollAccelCurves and the pointer/scroll acceleration tables.
-     * Actuation/Force are disabled only for the missing Taptic motor. */
-    {
-        OSObject *parsed = OSUnserializeXML(kMacMtpDefaultMultitouchXml, nullptr);
-        OSDictionary *decoded = parsed ? OSDynamicCast(OSDictionary, parsed) : nullptr;
-        if (decoded) {
-            decoded->retain();
-            mp->release();
-            mp = decoded;
-        }
-        if (parsed) parsed->release();
-    }
-    mp->setObject("ActuationSupported", kOSBooleanFalse);
-    mp->setObject("ForceSupported", kOSBooleanFalse);
-    mp->setObject("SupportsSilentClick", kOSBooleanFalse);
-    /* Restore Apple's 400dpi scroll resolution and leave the official scroll
-     * curve array untouched.  Keep only the tuned pointer curve and default
-     * curve indices. */
-    pogo_personality_set_number(mp, "HIDScrollResolution", 26214400u);
-    pogo_personality_set_number(mp, "HIDScrollResolutionX", 26214400u);
-    pogo_personality_set_number(mp, "HIDScrollResolutionY", 26214400u);
-    pogo_personality_set_number(mp, "HIDScrollResolutionZ", 26214400u);
-    pogo_personality_set_number(mp, "HIDTrackpadAcceleration", 45056u);
-    pogo_personality_set_number(mp, "HIDTrackpadScrollAcceleration", 20480u);
-    pogo_personality_set_number(personality, "HIDTrackpadAcceleration", 45056u);
-    pogo_personality_set_number(personality, "HIDTrackpadScrollAcceleration", 20480u);
-    {
-        /* 2.5x pointer curve boost (degree roots in 16.16: L=2.5, P=sqrt(2.5),
-         * C=cbrt(2.5), Q=sqrt(sqrt(2.5))). */
-        OSArray *ptrCurves = pogo_make_scaled_curves(
-            mp, "HIDAccelCurves", 163840u, 103622u, 88946u, 82407u);
-        if (ptrCurves) {
-            mp->setObject("UserPointerAccelCurvesKey", ptrCurves);
-            personality->setObject("UserPointerAccelCurvesKey", ptrCurves);
-            ptrCurves->release();
-        }
-        /* 3x scroll curve boost on top of the official 400dpi resolution
-         * (degree-root multipliers for 3x, pointer curve unchanged). */
-        OSArray *scrCurves = pogo_make_scaled_curves(
-            mp, "HIDScrollAccelCurves", 196608u, 113512u, 94519u, 86250u);
-        if (scrCurves) {
-            mp->setObject("UserScrollAccelCurvesKey", scrCurves);
-            personality->setObject("UserScrollAccelCurvesKey", scrCurves);
-            scrCurves->release();
-        }
-    }
-    personality->setObject("DefaultMultitouchProperties", mp);
-    {
-        OSDictionary *prefDef = OSDictionary::withCapacity(8);
-        if (prefDef) {
-            prefDef->setObject("Clicking", kOSBooleanTrue);
-            prefDef->setObject("TrackpadScroll", kOSBooleanTrue);
-            prefDef->setObject("TrackpadMomentumScroll", kOSBooleanTrue);
-            prefDef->setObject("TrackpadRightClick", kOSBooleanTrue);
-            prefDef->setObject("TrackpadPinch", kOSBooleanTrue);
-            pogo_personality_set_number(prefDef, "TrackpadHorizScroll", 1u);
-            pogo_personality_set_number(prefDef, "version", 12u);
-            personality->setObject("ApplePreferencesDefaultPreferences", prefDef);
-            prefDef->release();
-        }
-    }
-
-    pogo_personality_set_string(
-        pluginTypes, "0516B563-B15B-11DA-96EB-0014519758EF",
-        "AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin");
-    personality->setObject("IOCFPlugInTypes", pluginTypes);
-    array->setObject(personality);
-
-    added = gIOCatalogue->addDrivers(array, true);
-    personality->release();
-    mp->release();
-    usagePair->release();
-    usagePairs->release();
-    productIDs->release();
-    pluginTypes->release();
-    array->release();
-    return added;
-}
-
-void load_native_trackpad_kext()
-{
-    if (gPogoNativeKextLoadAttempted) return;
-    gPogoNativeKextLoadAttempted = true;
-    const OSReturn multitouch = OSKext::loadKextWithIdentifier(
-        "com.apple.driver.AppleMultitouchDriver", false, false,
-        kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
-    gPogoMultitouchKextLoadResult = (int)multitouch;
-    const OSReturn topcase = OSKext::loadKextWithIdentifier(
-        "com.apple.driver.AppleTopCaseHIDEventDriver", false, false,
-        kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
-    gPogoNativeKextLoadResult = (int)topcase;
-    const OSReturn topcaseV2 = OSKext::loadKextWithIdentifier(
-        "com.apple.driver.AppleTopCaseDriverV2", false, false,
-        kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
-    gPogoTrackpadPersonalityInstalled = pogo_install_trackpad_personality();
-    TB710FU_LOG("pogo: multigesture load=0x%x topcase load=0x%x topcaseV2 load=0x%x personality=%u\n",
-                (unsigned)multitouch, (unsigned)topcase, (unsigned)topcaseV2,
-                gPogoTrackpadPersonalityInstalled ? 1u : 0u);
+    (void)submit_report(gPogoMouseDevice, gBuf->pogoMouseVtable, gPogoMouseReport, report, sizeof(report));
 }
 
 IOLock *gKeyboardLock = nullptr;
 enum class PogoKeySource { Report, Shortcut, ReleasePending };
 bool gPogoReleasePending;
 
-void pogo_keyboard_submit(const uint8_t report[TB710FU_HID_KEYBOARD_BYTES])
+void pogo_keyboard_submit(const uint8_t report[8], PogoKeySource source = PogoKeySource::Report)
 {
     if (!gKeyboardDevice || !gKeyboardVtableReady || !gKeyboardReport || !report) return;
     note_hid_interaction();
@@ -2358,14 +1610,14 @@ void pogo_keyboard_submit(const uint8_t report[TB710FU_HID_KEYBOARD_BYTES])
     // Serialize both edges of a cover shortcut with all other keyboard writers.
     // Never release an existing key or combine a gesture with a held modifier.
     static bool busy;
-    const uint8_t up[TB710FU_HID_KEYBOARD_BYTES] = {};
+    const uint8_t up[8] = {};
     if (source != PogoKeySource::Report && !lock) return;
     if (lock) IOLockLock(lock);
     const bool gesture = source == PogoKeySource::Shortcut;
     bool pending = __atomic_load_n(&gPogoReleasePending, __ATOMIC_RELAXED);
     if (source == PogoKeySource::Report ||
         (gesture && !busy && !memcmp(gPogoState.lastKbReport, up, sizeof(up)))) {
-        if (submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, report, TB710FU_HID_KEYBOARD_BYTES) == kIOReturnSuccess) {
+        if (submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, report, 8u) == kIOReturnSuccess) {
             busy = memcmp(report, up, sizeof(up)) != 0;
             // An intervening physical or desktop report supersedes the shortcut.
             pending = gesture;
@@ -2374,6 +1626,7 @@ void pogo_keyboard_submit(const uint8_t report[TB710FU_HID_KEYBOARD_BYTES])
     if (pending && submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport,
                                 up, sizeof(up)) == kIOReturnSuccess)
         pending = busy = false;
+    __atomic_store_n(&gPogoReleasePending, pending, __ATOMIC_RELEASE);
     if (lock) IOLockUnlock(lock);
 }
 
@@ -2741,12 +1994,77 @@ void kbd_inject_thread_entry(void *, wait_result_t)
     }
     thread_terminate(current_thread());
 }
+
 void touch_dispatch_frame(const struct tb710fu_track_point *points, int clampedCount)
 {
-    /* TB710FU has a physical native trackpad.  Screen contacts are always
-     * published as direct touch; there is no mode that turns the panel into a
-     * second virtual trackpad or synthesizes keyboard events. */
-    touch_submit(points, clampedCount);
+    if (!gBuf) {
+        touch_submit(points, clampedCount);
+        return;
+    }
+    const uint32_t cfgSeq = __atomic_load_n(&gTouchCfgSeq, __ATOMIC_ACQUIRE);
+    if (cfgSeq != gTouchAppliedCfgSeq) {
+        gBuf->gesture.cfg = gBuf->activeCfg;
+        gTouchAppliedCfgSeq = cfgSeq;
+    }
+    const uint32_t mode = __atomic_load_n(&gTouchActiveMode, __ATOMIC_ACQUIRE);
+    const uint32_t nowMs = (uint32_t)(now_ns() / 1000000ull);
+    int32_t xs[opd2515_touch::kMaxContacts] = {};
+    int32_t ys[opd2515_touch::kMaxContacts] = {};
+    int32_t ids[opd2515_touch::kMaxContacts] = {};
+    int32_t ws[opd2515_touch::kMaxContacts] = {};
+    const uint32_t n = (clampedCount > (int)opd2515_touch::kMaxContacts)
+                           ? opd2515_touch::kMaxContacts
+                           : (clampedCount > 0 ? (uint32_t)clampedCount : 0u);
+    for (uint32_t i = 0u; i < n; ++i) {
+        xs[i] = points[i].x;
+        ys[i] = points[i].y;
+        ids[i] = (int32_t)points[i].id;
+        ws[i] = points[i].pressure;
+    }
+
+    if (mode == opd2515_touch::kModeTrackpad) {
+        const opd2515_kbd::KbdDirectRect rect1 = opd2515_kbd::unpackDirectRect(
+            __atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE));
+        const opd2515_kbd::KbdDirectRect rect2 = opd2515_kbd::unpackDirectRect(
+            __atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE));
+        const opd2515_kbd::KbdTouchSplitResult split = opd2515_kbd::splitTrackpadTouchesForDirectRects(
+            gBuf->kbdSplit, rect1, rect2, n, xs, ys, ids, ws);
+        if (split.emitDirectTouch) {
+            struct tb710fu_track_point dpts[opd2515_touch::kMaxContacts] = {};
+            for (uint32_t i = 0u; i < split.directCount && i < opd2515_touch::kMaxContacts; ++i) {
+                dpts[i].id = (uint8_t)(split.directIds[i] & 0xff);
+                dpts[i].x = split.directXs[i];
+                dpts[i].y = split.directYs[i];
+                dpts[i].pressure = split.directWs[i];
+            }
+            touch_submit(dpts, (int)split.directCount);
+        } else if (gPrevTouchCount != 0u) {
+            touch_submit(nullptr, 0);
+        }
+        if (split.emitTrackpadFrame) {
+            opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
+                gBuf->gesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs);
+            apply_gesture_output(go);
+        }
+    } else {
+        opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
+            gBuf->gesture, mode, n, xs, ys, ids, nowMs);
+        if (go.cancelDirectTouch || go.suppressDirectTouch) {
+            touch_submit(nullptr, 0);
+        } else if (go.edgeDropMask != 0u) {
+            struct tb710fu_track_point fpts[opd2515_touch::kMaxContacts] = {};
+            int fn = 0;
+            for (uint32_t i = 0u; i < n; ++i) {
+                const uint32_t sl = (uint32_t)(ids[i] >= 0 ? ids[i] : (int32_t)i) % opd2515_touch::kMaxContacts;
+                if ((go.edgeDropMask & (1u << sl)) != 0u) continue;
+                fpts[fn++] = points[i];
+            }
+            touch_submit(fpts, fn);
+        } else {
+            touch_submit(points, clampedCount);
+        }
+        apply_gesture_output(go);
+    }
 }
 
 void touch_loop(void)
@@ -3188,7 +2506,6 @@ void touch_start(void)
     gTouchDevice = create_hid_device("TB710FU Touchscreen", 0x0Du, 0x04u, 0x17EFu, 0x0001u,
                                      gBuf->touchVtable, kHidTouch);
     if (!gTouchDevice) return;
-    gTouchDevice->setProperty("Tb710fuDirectTouchOnly", 1u, 32);
     if (!start_hid_device(gTouchDevice, "TB710FU Touchscreen")) {
         gTouchDevice->release();
         gTouchDevice = nullptr;
@@ -3278,6 +2595,7 @@ void touch_start(void)
         thread_deallocate(gKbdInjectThread);
         gKbdInjectThread = nullptr;
     }
+
     tb710fu_nvt_core_reset(&gBuf->core);
     tb710fu_tracker_init(&gTracker, (int32_t)TB710FU_HID_TOUCH_LOGICAL_X,
                          (int32_t)TB710FU_HID_TOUCH_LOGICAL_Y);
@@ -3385,7 +2703,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
-        __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -3712,15 +3029,6 @@ void keys_loop(void)
 
 void keys_start(void)
 {
-    {
-        IOLock *ledLock = pogo_led_lock();
-        if (ledLock) {
-            IOLockLock(ledLock);
-            tb710fu_pogo_led_init(&gPogoLed);
-            __atomic_store_n(&gPogoLedResyncPending, 0u, __ATOMIC_RELEASE);
-            IOLockUnlock(ledLock);
-        }
-    }
     if (!map_region(TB710FU_SPMI_CORE_BASE, TB710FU_SPMI_CORE_BYTES, gSpmiCore) ||
         !map_region(TB710FU_SPMI_OBS_BASE, TB710FU_SPMI_OBS_BYTES, gSpmiObs) ||
         !map_region(TB710FU_SPMI_CNFG_BASE, TB710FU_SPMI_CNFG_BYTES, gSpmiCnfg)) {
@@ -3815,7 +3123,7 @@ void keys_start(void)
                                         gBuf->keyboardVtable, kHidKeyboard);
     if (gKeyboardDevice) {
         if (start_hid_device(gKeyboardDevice, "TB710FU Keyboard")) {
-            gKeyboardReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_KEYBOARD_BYTES, kIODirectionNone);
+            gKeyboardReport = IOBufferMemoryDescriptor::withCapacity(8u, kIODirectionNone);
             TB710FU_LOG("keyboard: virtual HID keyboard ready (%p)\n", (void *)gKeyboardDevice);
         } else {
             gKeyboardDevice->release();
@@ -3823,23 +3131,15 @@ void keys_start(void)
         }
     }
 
-    load_native_trackpad_kext();
-    gPogoTrackpadDevice = create_hid_device("Apple Internal Keyboard / Trackpad", 0x01u, 0x02u, 0x0u, 0x0u,
-                                            gBuf->pogoTrackpadVtable, kHidPogoTrackpad);
-    if (gPogoTrackpadDevice) {
-        gPogoTrackpadDevice->setProperty("Tb710fuNativeKextLoad",
-                                         (unsigned)gPogoNativeKextLoadResult, 32);
-        gPogoTrackpadDevice->setProperty("Tb710fuMultitouchKextLoad",
-                                         (unsigned)gPogoMultitouchKextLoadResult, 32);
-        gPogoTrackpadDevice->setProperty("Tb710fuTrackpadPersonality",
-                                         gPogoTrackpadPersonalityInstalled ? 1u : 0u, 32);
-        if (start_hid_device(gPogoTrackpadDevice, "Magic Trackpad 2")) {
-            gPogoTrackpadReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_MT2_REPORT_MAX, kIODirectionNone);
-            pogo_tp_diag_publish();
-            TB710FU_LOG("pogo: native Magic Trackpad 2 HID ready (%p)\n", (void *)gPogoTrackpadDevice);
+    gPogoMouseDevice = create_hid_device("TB710FU Pogo Touchpad", 0x01u, 0x02u, 0x17EFu, 0x61BAu,
+                                         gBuf->pogoMouseVtable, kHidPogoMouse);
+    if (gPogoMouseDevice) {
+        if (start_hid_device(gPogoMouseDevice, "TB710FU Pogo Touchpad")) {
+            gPogoMouseReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_POGO_MOUSE_BYTES, kIODirectionNone);
+            TB710FU_LOG("pogo: touchpad HID mouse ready (%p)\n", (void *)gPogoMouseDevice);
         } else {
-            gPogoTrackpadDevice->release();
-            gPogoTrackpadDevice = nullptr;
+            gPogoMouseDevice->release();
+            gPogoMouseDevice = nullptr;
         }
     }
 
@@ -3857,79 +3157,64 @@ void keys_start(void)
             uint32_t attachRxFrames = 0u;
             uint32_t retryCount = 0u;
             uint64_t lastKickNs = 0u;
-            uint64_t nextLedAttemptNs = 0u;
-            uint64_t lastTouchEmitWallNs = 0u;
-            bool capsWasDown = false;
-            struct tb710fu_pogo_tp_state pogoTrackpad;
-
-            tb710fu_pogo_tp_init(&pogoTrackpad);
+            tb710fu_pogo_motion pad = {};
+            uint32_t padEpoch = __atomic_load_n(&gPogoPadEpoch, __ATOMIC_ACQUIRE);
 
             auto emitKb = [&](bool force) {
-                uint8_t rep[TB710FU_HID_KEYBOARD_BYTES] = {};
-                bool capsDown = false;
+                uint8_t rep[8] = {};
+                unsigned n = 0u;
+                auto addUsage = [&](uint8_t u) {
+                    if (!u || n >= 6u) return;
+                    for (unsigned i = 0u; i < n; ++i) if (rep[2u + i] == u) return;
+                    rep[2u + n++] = u;
+                };
+                rep[0] = gPogoState.kbModifiers;
                 for (unsigned i = 0u; i < 6u; ++i) {
-                    if (gPogoState.keys.kb_keys[i] == 0x39u) capsDown = true;
+                    uint8_t k = gPogoState.kbKeys[i];
+                    if (!k) continue;
+                    if (gPogoState.fnMode && k == 0x46u) k = 0x40u;
+                    addUsage(k);
                 }
-                (void)tb710fu_pogo_key_build_report(&gPogoState.keys, rep, sizeof(rep));
-                /* Mirror the physical Caps key-down edge so the indicator also
-                 * tracks input-source switching, while 0x39 still reaches macOS. */
-                if (capsDown && !capsWasDown) pogo_led_note_local_toggle();
-                capsWasDown = capsDown;
-                if (force || memcmp(rep, gPogoState.lastKbReport, sizeof(rep)) != 0) {
-                    memcpy(gPogoState.lastKbReport, rep, sizeof(rep));
+                for (unsigned i = 0u; i < 2u; ++i) {
+                    const uint16_t u = gPogoState.mmUsage[i];
+                    if (!u || u == 0x0398u || u == 0x0392u) continue;
+                    if (gPogoState.fnMode) {
+                        uint8_t fn = 0u;
+                        if (u == 0x00E2u) fn = 0x3Au;
+                        else if (u == 0x00EAu) fn = 0x3Bu;
+                        else if (u == 0x00E9u) fn = 0x3Cu;
+                        else if (u == 0x0391u) fn = 0x3Du;
+                        else if (u == 0x0070u) fn = 0x3Eu;
+                        else if (u == 0x006Fu) fn = 0x3Fu;
+                        else if (u == 0x0394u) fn = 0x41u;
+                        else if (u == 0x0395u) fn = 0x42u;
+                        addUsage(fn);
+                    } else if (u == 0x00E2u) { addUsage(0x7Fu); }
+                    else if (u == 0x00E9u) { addUsage(0x80u); }
+                    else if (u == 0x00EAu) { addUsage(0x81u); }
+                    else if (u == 0x0070u) { addUsage(0x69u); }
+                    else if (u == 0x006Fu) { addUsage(0x6Au); }
+                    else if (u == 0x0393u) { rep[0] |= 0x08u; addUsage(0x2Cu); }
+                    else if (u == 0x038Eu) { rep[0] |= 0x09u; addUsage(0x14u); }
+                }
+                if (force || memcmp(rep, gPogoState.lastKbReport, 8u) != 0) {
+                    memcpy(gPogoState.lastKbReport, rep, 8u);
                     pogo_keyboard_submit(rep);
                 }
             };
 
-            auto flushTrackpad = [&](uint64_t at_ns) {
-                struct tb710fu_pogo_tp_report reports[TB710FU_POGO_TP_MAX_REPORTS];
-                const unsigned produced = tb710fu_pogo_tp_cancel(&pogoTrackpad, at_ns, reports);
-                for (unsigned r = 0u; r < produced; ++r) pogo_trackpad_submit(&reports[r]);
-                tb710fu_pogo_tp_init(&pogoTrackpad);
-            };
-
-            auto resetNativeButtons = [&]() {
+            auto resetPad = [&]() {
+                if (gPogoState.prevTouchButtons) pogo_mouse_submit(0u, 0, 0, 0);
+                pogo_motion_reset(&pad);
+                gPogoState.trackId = -1;
+                gPogoState.touchHavePrev = false;
+                gPogoState.accX = gPogoState.accY = 0;
                 gPogoState.btnRaw = gPogoState.btnRawCount = gPogoState.btnCommitted = 0u;
                 gPogoState.physClickIsRight = false;
-            };
-
-            auto updateButtons = [&](uint8_t rawButtons, unsigned activeCount) -> uint8_t {
-                if (rawButtons == gPogoState.btnRaw) {
-                    if (gPogoState.btnRawCount < 2u) ++gPogoState.btnRawCount;
-                } else {
-                    gPogoState.btnRaw = rawButtons;
-                    gPogoState.btnRawCount = 1u;
-                }
-                if (gPogoState.btnRawCount >= 2u && gPogoState.btnCommitted != gPogoState.btnRaw) {
-                    const uint8_t prevB = gPogoState.btnCommitted;
-                    gPogoState.btnCommitted = gPogoState.btnRaw;
-                    if (prevB == 0u && gPogoState.btnCommitted == 1u && activeCount >= 2u)
-                        gPogoState.physClickIsRight = true;
-                    else if (gPogoState.btnCommitted == 0u)
-                        gPogoState.physClickIsRight = false;
-                }
-                {
-                    uint8_t outButtons = gPogoState.btnCommitted;
-                    if (outButtons == 1u && gPogoState.physClickIsRight) outButtons = 2u;
-                    return outButtons;
-                }
-            };
-
-            auto resetSession = [&]() {
-                connected = false;
-                gPogoState.parseState = 0u;
-                gPogoState.rxRawLen = 0u;
-                tb710fu_pogo_key_release_all(&gPogoState.keys);
-                memset(gPogoState.lastKbReport, 0, sizeof(gPogoState.lastKbReport));
-                resetNativeButtons();
-                capsWasDown = false;
-                lastTouchEmitWallNs = 0u;
-                /* The mirrored Caps state survives detach/attach. Only the
-                 * link generation is invalidated, so the next connected
-                 * session re-applies the current desired value. */
-                pogo_led_note_link_lost();
-                nextLedAttemptNs = 0u;
-                tb710fu_pogo_tp_init(&pogoTrackpad);
+                gPogoState.prevTouchButtons = 0u;
+                gPogoState.prevActiveCount = 0u;
+                gPogoState.tapPendingBtn = 0u;
+                gPogoState.tapReleaseNs = 0u;
             };
             auto resetSession = [&]() {
                 connected = false;
@@ -3963,11 +3248,6 @@ void keys_start(void)
                 }
                 gPogoState.attached = nowAttached;
                 const uint64_t now = now_ns();
-                if (__atomic_exchange_n(&gPogoLedResyncPending, 0u, __ATOMIC_ACQ_REL) != 0u &&
-                    connected) {
-                    pogo_led_note_link_refresh();
-                    nextLedAttemptNs = 0u;
-                }
                 if (nowAttached && !wasAttached) {
                     wasAttached = true;
                     resetSession();
@@ -3985,15 +3265,12 @@ void keys_start(void)
                         if ((rd32(gPogoState.se7, TB710FU_GENI_STATUS) & TB710FU_GENI_S_STATUS_ACTIVE) == 0u) {
                             pogo_se_arm_rx(&gPogoState);
                         }
-                        pogo_led_note_link_refresh();
-                        nextLedAttemptNs = 0u;
-                        (void)pogo_send_enable_seq(&gPogoState, true);
+                        pogo_send_enable_seq(&gPogoState, true);
                     }
                 } else if (!nowAttached && wasAttached) {
                     wasAttached = false;
-                    if (pogoTrackpad.active != 0u) flushTrackpad(now);
                     resetSession();
-                    uint8_t emptyKb[TB710FU_HID_KEYBOARD_BYTES] = {};
+                    uint8_t emptyKb[8] = {};
                     pogo_keyboard_submit(emptyKb);
                     TB710FU_LOG("pogo: keyboard detached (GPIO81=1)\n");
                 }
@@ -4002,9 +3279,7 @@ void keys_start(void)
                     continue;
                 }
 
-                /* 256B: pogo_uart_read_bytes drains all RX FIFO words and drops
-                 * anything past cap; 64B silently lost tail bytes on bursts. */
-                uint8_t chunk[256];
+                uint8_t chunk[64];
                 const size_t n = pogo_uart_read_bytes(&gPogoState, chunk, sizeof(chunk));
                 for (size_t i = 0u; i < n; ++i) {
                     const uint8_t b = chunk[i];
@@ -4047,99 +3322,142 @@ void keys_start(void)
                                 }
                                 ++gPogoState.rxFrames;
                                 if (evt == TB710FU_POGO_EVT_KEYPRESS && plen >= 9) {
-                                    tb710fu_pogo_key_on_keypress(&gPogoState.keys, pay, (size_t)plen);
+                                    gPogoState.kbModifiers = pay[2];
+                                    memcpy(gPogoState.kbKeys, &pay[3], 6u);
                                     emitKb(false);
                                 } else if (evt == TB710FU_POGO_EVT_MMKEY && plen >= 6) {
-                                    const unsigned keyFlags =
-                                        tb710fu_pogo_key_on_mmkey(&gPogoState.keys, pay, (size_t)plen);
-                                    if (keyFlags & TB710FU_POGO_KEY_FLAG_FN_TOGGLED) {
-                                        TB710FU_LOG("pogo: fnMode=%u\n", gPogoState.keys.fn_mode ? 1u : 0u);
+                                    const uint16_t oldU[2] = { gPogoState.mmUsage[0], gPogoState.mmUsage[1] };
+                                    const uint16_t newU[2] = {
+                                        (uint16_t)(pay[2] | (pay[3] << 8)),
+                                        (uint16_t)(pay[4] | (pay[5] << 8)),
+                                    };
+                                    for (unsigned k = 0u; k < 2u; ++k) {
+                                        const uint16_t u = newU[k];
+                                        if (!u || u == oldU[0] || u == oldU[1]) continue;
+                                        if (u == 0x0398u) {
+                                            gPogoState.fnMode = !gPogoState.fnMode;
+                                            TB710FU_LOG("pogo: fnMode=%u\n", gPogoState.fnMode ? 1u : 0u);
+                                        } else if (u == 0x0392u) {
+                                            gPogoState.tpDisabled = !gPogoState.tpDisabled;
+                                            resetPad();
+                                            TB710FU_LOG("pogo: touchpad disabled=%u\n", gPogoState.tpDisabled ? 1u : 0u);
+                                        }
                                     }
-                                    if (keyFlags & TB710FU_POGO_KEY_FLAG_TP_TOGGLED) {
-                                        gPogoState.tpDisabled = !gPogoState.tpDisabled;
-                                        flushTrackpad(now);
-                                        resetNativeButtons();
-                                        TB710FU_LOG("pogo: touchpad disabled=%u\n", gPogoState.tpDisabled ? 1u : 0u);
-                                    }
+                                    gPogoState.mmUsage[0] = newU[0];
+                                    gPogoState.mmUsage[1] = newU[1];
                                     emitKb(false);
                                 } else if (evt == TB710FU_POGO_EVT_SYNC_UPLINK) {
                                     if (!connected) {
                                         connected = true;
                                         TB710FU_LOG("pogo: uplink sync (0x16) -> connected\n");
-                                        pogo_led_note_link_refresh();
-                                        nextLedAttemptNs = 0u;
-                                        (void)pogo_send_enable_seq(&gPogoState, false);
+                                        pogo_send_enable_seq(&gPogoState, false);
                                     }
                                 } else if (evt == TB710FU_POGO_EVT_TOUCH && plen >= 3 && !gPogoState.tpDisabled) {
                                     const uint8_t rawButtons = pay[2] & 0x03u;
                                     const unsigned fingers = (pay[1] > 1u) ? ((unsigned)(pay[1] - 1u) / 5u) : 0u;
                                     if (fingers <= 4u && (size_t)plen >= 3u + 5u * fingers) {
-                                        struct tb710fu_pogo_tp_contact rawContacts[TB710FU_POGO_TP_FINGERS_MAX];
-                                        unsigned rawCount = 0u;
+                                        int8_t actId[4];
+                                        int32_t actX[4], actY[4];
                                         unsigned activeCount = 0u;
-                                        uint16_t seenRawIds = 0u;
-                                        bool saneTouch = true;
                                         for (unsigned f = 0u; f < fingers; ++f) {
                                             const size_t off = 3u + 5u * f;
-                                            const uint8_t rawId = (uint8_t)((pay[off] >> 4) & 0x0Fu);
-                                            const uint16_t rawX = (uint16_t)(pay[off + 1u] | (pay[off + 2u] << 8));
-                                            const uint16_t rawY = (uint16_t)(pay[off + 3u] | (pay[off + 4u] << 8));
-                                            /* Reject byte-loss/desync frames that slip past the 8-bit
-                                             * additive checksum: duplicate raw IDs or impossible
-                                             * active coordinates. Tip=0 coords are frozen downstream. */
-                                            if ((seenRawIds & (uint16_t)(1u << rawId)) != 0u ||
-                                                ((pay[off] & 0x01u) != 0u &&
-                                                 (rawX > (uint16_t)(TB710FU_POGO_TP_X_MAX + 32u) ||
-                                                  rawY > (uint16_t)(TB710FU_POGO_TP_Y_MAX + 32u)))) {
-                                                saneTouch = false;
-                                                break;
-                                            }
-                                            seenRawIds |= (uint16_t)(1u << rawId);
-                                            if (rawCount < TB710FU_POGO_TP_FINGERS_MAX) {
-                                                rawContacts[rawCount].id = rawId;
-                                                rawContacts[rawCount].tip = (uint8_t)(pay[off] & 0x01u);
-                                                rawContacts[rawCount].x = rawX;
-                                                rawContacts[rawCount].y = rawY;
-                                                ++rawCount;
-                                            }
                                             if ((pay[off] & 0x01u) != 0u) {
+                                                actId[activeCount] = (int8_t)((pay[off] >> 4) & 0x0Fu);
+                                                actX[activeCount] = (int32_t)(pay[off + 1u] | (pay[off + 2u] << 8));
+                                                actY[activeCount] = (int32_t)(pay[off + 3u] | (pay[off + 4u] << 8));
                                                 ++activeCount;
                                             }
                                         }
-                                        if (!saneTouch) {
-                                            ++gPogoState.rxErrors;
-                                            continue;
+                                        if (rawButtons == gPogoState.btnRaw) {
+                                            if (gPogoState.btnRawCount < 2u) ++gPogoState.btnRawCount;
+                                        } else {
+                                            gPogoState.btnRaw = rawButtons;
+                                            gPogoState.btnRawCount = 1u;
                                         }
-                                        const uint8_t outButtons = updateButtons(rawButtons, activeCount);
-                                        const uint64_t frameNowNs = now_ns();
-                                        const bool pureMove =
-                                            tb710fu_pogo_tp_is_pure_move(&pogoTrackpad, rawContacts,
-                                                                         rawCount, outButtons != 0u ? 1u : 0u) != 0;
-                                        /* Direct, zero-queue emission with real per-frame time. Only
-                                         * skip intermediate pure-movement frames bunched <5 ms apart
-                                         * (keeping position/time pairing exact without adding latency
-                                         * or queueing press/lift transitions). */
-                                        if (pureMove && lastTouchEmitWallNs != 0u &&
-                                            (frameNowNs - lastTouchEmitWallNs) < 5000000ull) {
-                                            continue;
+                                        if (gPogoState.btnRawCount >= 2u && gPogoState.btnCommitted != gPogoState.btnRaw) {
+                                            const uint8_t prevB = gPogoState.btnCommitted;
+                                            gPogoState.btnCommitted = gPogoState.btnRaw;
+                                            if (prevB == 0u && gPogoState.btnCommitted == 1u && activeCount >= 2u)
+                                                gPogoState.physClickIsRight = true;
+                                            else if (gPogoState.btnCommitted == 0u)
+                                                gPogoState.physClickIsRight = false;
                                         }
-                                        /* Native-only: absolute Pogo contacts always go to the
-                                         * MTCompactV7 trackpad; legacy relative mouse, wheel and
-                                         * gesture simulation paths are retired. */
-                                        {
-                                            struct tb710fu_pogo_tp_report reports[TB710FU_POGO_TP_MAX_REPORTS];
-                                            const unsigned produced = tb710fu_pogo_tp_feed(
-                                                &pogoTrackpad, frameNowNs, rawContacts, rawCount,
-                                                outButtons != 0u ? 1u : 0u, reports);
-                                            for (unsigned r = 0u; r < produced; ++r) {
-                                                pogo_trackpad_submit(&reports[r]);
+                                        uint8_t outButtons = gPogoState.btnCommitted;
+                                        if (outButtons == 1u && gPogoState.physClickIsRight) outButtons = 2u;
+                                        if (outButtons != 0u) {
+                                            gPogoState.tapPendingBtn = 0u;
+                                            gPogoState.tapReleaseNs = 0u;
+                                        }
+                                        auto abs32 = [](int32_t v) { return v < 0 ? -v : v; };
+                                        if (activeCount > 0u && gPogoState.prevActiveCount == 0u) {
+                                            gPogoState.tapStartNs = now;
+                                            gPogoState.tapMaxFingers = (uint8_t)activeCount;
+                                            gPogoState.tapStartX = actX[0];
+                                            gPogoState.tapStartY = actY[0];
+                                            gPogoState.tapMoved = false;
+                                            gPogoState.tapPhysClicked = (rawButtons != 0u);
+                                        } else if (activeCount > 0u) {
+                                            if (activeCount > gPogoState.tapMaxFingers) gPogoState.tapMaxFingers = (uint8_t)activeCount;
+                                            if (rawButtons != 0u) gPogoState.tapPhysClicked = true;
+                                            if (activeCount == 1u && gPogoState.tapMaxFingers == 1u &&
+                                                (abs32(actX[0] - gPogoState.tapStartX) > 95 || abs32(actY[0] - gPogoState.tapStartY) > 95))
+                                                gPogoState.tapMoved = true;
+                                        } else if (activeCount == 0u && gPogoState.prevActiveCount > 0u) {
+                                            const uint64_t ms = (now >= gPogoState.tapStartNs) ? ((now - gPogoState.tapStartNs) / 1000000ull) : 999ull;
+                                            if (!gPogoState.tapMoved && !gPogoState.tapPhysClicked && outButtons == 0u && ms >= 12ull && ms <= 260ull) {
+                                                if (gPogoState.tapMaxFingers == 1u || gPogoState.tapMaxFingers == 2u) {
+                                                    gPogoState.tapPendingBtn = gPogoState.tapMaxFingers;
+                                                    gPogoState.tapReleaseNs = now + 20000000ull;
+                                                }
                                             }
                                         }
-                                        lastTouchEmitWallNs = frameNowNs;
+                                        gPogoState.prevActiveCount = (uint8_t)activeCount;
+
+                                        const uint32_t cfg = __atomic_load_n(&gPogoOptions, __ATOMIC_ACQUIRE);
+                                        const auto motion = pogo_motion_step(&pad, activeCount, actId, actX, actY,
+                                            cfg, rawButtons || outButtons);
+                                        if (motion.claimed) gPogoState.tapMoved = true;
+                                        if (motion.zoom || motion.swipeX || motion.swipeY)
+                                            pogo_gesture_action(motion);
+                                        int8_t dx = 0, dy = 0;
+                                        auto clamp8 = [](int32_t v) -> int8_t { return v > 127 ? 127 : (v < -127 ? -127 : (int8_t)v); };
+                                        if (activeCount == 1u && !pad.count && pad.mode != POGO_UNTIL_UP) {
+                                            if (gPogoState.touchHavePrev && gPogoState.trackId == actId[0]) {
+                                                const int32_t rdx = actX[0] - gPogoState.touchPrevX;
+                                                const int32_t rdy = actY[0] - gPogoState.touchPrevY;
+                                                if (abs32(rdx) <= 450 && abs32(rdy) <= 450) {
+                                                    const int32_t sx = gPogoState.accX + rdx * 2;
+                                                    const int32_t sy = gPogoState.accY + rdy * 2;
+                                                    const int32_t ox = sx / 3;
+                                                    const int32_t oy = sy / 3;
+                                                    gPogoState.accX = sx - ox * 3;
+                                                    gPogoState.accY = sy - oy * 3;
+                                                    dx = clamp8(ox);
+                                                    dy = clamp8(oy);
+                                                } else {
+                                                    gPogoState.accX = gPogoState.accY = 0;
+                                                }
+                                            } else {
+                                                gPogoState.accX = gPogoState.accY = 0;
+                                            }
+                                            gPogoState.trackId = actId[0];
+                                            gPogoState.touchPrevX = actX[0];
+                                            gPogoState.touchPrevY = actY[0];
+                                            gPogoState.touchHavePrev = true;
+                                        } else {
+                                            gPogoState.touchHavePrev = false;
+                                            gPogoState.trackId = -1;
+                                            gPogoState.accX = gPogoState.accY = 0;
+                                        }
+                                        const uint8_t finalBtn = outButtons ? outButtons : gPogoState.tapPendingBtn;
+                                        if (finalBtn != gPogoState.prevTouchButtons || dx || dy || motion.wheel || motion.pan) {
+                                            gPogoState.prevTouchButtons = finalBtn;
+                                            pogo_mouse_submit(finalBtn, dx, dy, motion.wheel, motion.pan);
+                                        }
                                     }
                                 }
                             }
-                        } else if (gPogoState.rxRawLen < 96u) {
+                        } else if (gPogoState.rxRawLen < sizeof(gPogoState.rxRaw)) {
                             gPogoState.rxRaw[gPogoState.rxRawLen++] = b;
                         } else {
                             ++gPogoState.rxErrors;
@@ -4148,30 +3466,23 @@ void keys_start(void)
                         }
                     }
                 }
-                /* Apply the host's latest LED Output.  A successful UART write
-                 * means the command left the kernel, not that firmware ACKed
-                 * it; a failed write stays pending and is retried on a bounded
-                 * cadence.  New host output and a new link epoch bypass the
-                 * cadence immediately. */
-                if (connected && now >= nextLedAttemptNs) {
-                    uint8_t wantLed = 0u;
-                    if (pogo_led_wants_send(&wantLed)) {
-                        uint8_t ledCmd[5] = { 0x6Au, 0x03u, 0x27u, 0x01u, 0x00u };
-                        ledCmd[4] = wantLed;
-                        const int sent = pogo_send_cmd(&gPogoState, ledCmd, sizeof(ledCmd)) ? 1 : 0;
-                        pogo_led_note_send(sent);
-                        nextLedAttemptNs = sent ? 0u : now + 250000000ull;
+                if (gPogoState.tapPendingBtn != 0u && now >= gPogoState.tapReleaseNs) {
+                    gPogoState.tapPendingBtn = 0u;
+                    gPogoState.tapReleaseNs = 0u;
+                    uint8_t outBtn = gPogoState.btnCommitted;
+                    if (outBtn == 1u && gPogoState.physClickIsRight) outBtn = 2u;
+                    if (outBtn != gPogoState.prevTouchButtons) {
+                        gPogoState.prevTouchButtons = outBtn;
+                        pogo_mouse_submit(outBtn, 0, 0, 0);
                     }
                 }
                 if (gPogoState.rxFrames == attachRxFrames && retryCount < 6u &&
                     now >= lastKickNs && (now - lastKickNs) >= 1500000000ull) {
                     ++retryCount;
                     lastKickNs = now;
-                    pogo_led_note_link_refresh();
-                    nextLedAttemptNs = 0u;
-                    (void)pogo_send_enable_seq(&gPogoState, true);
+                    pogo_send_enable_seq(&gPogoState, true);
                 }
-                IOSleep(1);
+                IOSleep(2);
             }
             resetPad();
             thread_terminate(current_thread());
@@ -4223,13 +3534,11 @@ extern "C" void tb710fu_input_type(const char *text)
         return;
     }
     auto sendKey = [](uint8_t mod, uint8_t code) {
-        uint8_t rep[TB710FU_HID_KEYBOARD_BYTES] = {mod, 0u, code};
-        (void)submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, rep,
-                            TB710FU_HID_KEYBOARD_BYTES);
+        uint8_t rep[8] = {mod, 0u, code, 0u, 0u, 0u, 0u, 0u};
+        pogo_keyboard_submit(rep);
         IOSleep(30);
-        uint8_t up[TB710FU_HID_KEYBOARD_BYTES] = {};
-        (void)submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, up,
-                            TB710FU_HID_KEYBOARD_BYTES);
+        uint8_t up[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        pogo_keyboard_submit(up);
         IOSleep(30);
     };
     unsigned sent = 0u;
@@ -4452,22 +3761,9 @@ extern "C" int tb710fu_torch_set_ma(int ma)
 
 extern "C" void tb710fu_input_report(void)
 {
-    struct tb710fu_pogo_led_status led = {};
-    {
-        IOLock *lock = pogo_led_lock();
-        if (lock) {
-            IOLockLock(lock);
-            tb710fu_pogo_led_snapshot(&gPogoLed, &led);
-            IOLockUnlock(lock);
-        }
-    }
-    printf("TB710FU PogoRx: rx_frames=%u rx_errors=%u uart=%u attached=%u\n",
-           gPogoState.rxFrames, gPogoState.rxErrors,
-           gPogoState.uartReady ? 1u : 0u, tb710fu_pogo_attached_get());
-    printf("TB710FU Input: touch_ready=%u route=direct mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
+    printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
            "irq=%u(%u) keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u "
-           "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u) "
-           "led=%u/%u ep=%u/%u ok=%u fail=%u sys=%u rst=%u\n",
+           "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u)\n",
            __atomic_load_n(&gTouchReady, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchSpiMode, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchFwVer, __ATOMIC_RELAXED),
@@ -4502,9 +3798,7 @@ extern "C" void tb710fu_input_report(void)
            tb710fu_pogo_attached_get(),
            gPogoState.uartReady ? 1u : 0u,
            gPogoState.rxFrames,
-           gPogoState.rxErrors,
-           led.desired_caps, led.applied_caps, led.applied_epoch, led.link_epoch,
-           led.send_successes, led.send_failures, led.system_updates, led.resends);
+           gPogoState.rxErrors);
     printf("TB710FU Standby: ready=%u fail=%d entries=%u phase=%u reason=%u intid=%u ticks=%u sp=%u masked=%u cf=%u\n",
            __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_RELAXED),
            (int)__atomic_load_n(&gStandbyFail, __ATOMIC_RELAXED),
@@ -4516,18 +3810,6 @@ extern "C" void tb710fu_input_report(void)
            armcpu_sleep_stats.spurious,
            armcpu_sleep_stats.masked,
            armcpu_sleep_stats.cpu_off_failures);
-}
-
-extern "C" int tb710fu_pogo_led_status_snapshot(struct tb710fu_pogo_led_status *out)
-{
-    IOLock *lock;
-    if (!out) return EINVAL;
-    lock = pogo_led_lock();
-    if (!lock) return ENOMEM;
-    IOLockLock(lock);
-    tb710fu_pogo_led_snapshot(&gPogoLed, out);
-    IOLockUnlock(lock);
-    return 0;
 }
 
 /* ---- entry point used by the boot-time service list ---- */
@@ -4754,6 +4036,7 @@ extern "C" void tb710fu_input_stop(void)
         IOLockLock(gKbdQueueLock);
         IOLockWakeup(gKbdQueueLock, &gKbdQueueHead, false);
         IOLockUnlock(gKbdQueueLock);
+    }
     TB710FU_LOG("stop requested\n");
 }
 
