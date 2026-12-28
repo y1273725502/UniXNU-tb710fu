@@ -18,7 +18,7 @@ struct Policy {
 constexpr Policy policies[] = {
     {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 300, 16, 16},
     {{ 998400, 1344000, 1555200, 1344000},  960000, 4, 120, 40, 16},
-    {{1459200, 2112000, 2419200, 2112000}, 1536000, 7, 400, 24, 24},
+    {{1459200, 2112000, 2419200, 2112000}, 1536000, 6, 400, 24, 24},
 };
 constexpr unsigned saverCapKHz[] = {1689600, 2112000, 2419200, 2112000};
 
@@ -57,8 +57,9 @@ constexpr ThermalPolicy thermalPolicies[] = {
     {840, 910, 860, 935, 6u, 4u, 880, 920},
     // Saver (1): cooler envelope for lower skin temp & battery preservation
     {780, 860, 810, 935, 4u, 3u, 820, 870},
-    // Performance (2): sustained high-FPS gaming envelope with smoother 87..93 C taper
-    {870, 930, 895, 940, 8u, 6u, 900, 940},
+    // Performance (2): sustained high-FPS gaming envelope; GPU soft floor >= 680 MHz
+    // avoids >8 ms slow GPU frames while keeping full 90..94 C envelope for CPU-only loads.
+    {870, 925, 890, 935, 8u, 7u, 900, 940},
 };
 
 constexpr const ThermalPolicy &thermalPolicy(int mode) {

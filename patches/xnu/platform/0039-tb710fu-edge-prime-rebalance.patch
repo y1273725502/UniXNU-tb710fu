@@ -64,7 +64,7 @@ index 5c8b3d1..e4f5a6b 100644
  		return true;
  	}
  
-@@ -5904,4 +5912,56 @@ sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pse
+@@ -5904,4 +5912,65 @@ sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pse
  		pset_unlock(candidate_pset);
  	}
 +	pset_id_t prime_pset = os_atomic_load(&sched_edge_default_prime_pset_id, relaxed);
@@ -93,6 +93,8 @@ index 5c8b3d1..e4f5a6b 100644
 +			uint64_t pending_map = os_atomic_load(&candidate_pset->pending_AST_PREEMPT_cpu_mask, relaxed);
 +			uint64_t eligible_map = running_map & ~pending_map;
 +			sched_bucket_t best_qos = TH_BUCKET_SCHED_MAX;
++			int16_t best_pri = -1;
++			bool best_is_user = false;
 +			int best_cpu = -1;
 +			for (int cpuid = lsb_first(eligible_map); cpuid >= 0; cpuid = lsb_next(eligible_map, cpuid)) {
 +				thread_t active = processor_array[cpuid]->active_thread;
@@ -100,10 +102,17 @@ index 5c8b3d1..e4f5a6b 100644
 +					continue;
 +				}
 +				sched_bucket_t q = os_atomic_load(&candidate_pset->cpu_running_buckets[cpuid], relaxed);
-+				if ((q == TH_BUCKET_FIXPRI || q == TH_BUCKET_SHARE_FG ||
-+				     q == TH_BUCKET_SHARE_IN || q == TH_BUCKET_SHARE_DF) && q < best_qos) {
-+					best_qos = q;
-+					best_cpu = cpuid;
++				if (q == TH_BUCKET_FIXPRI || q == TH_BUCKET_SHARE_FG ||
++				    q == TH_BUCKET_SHARE_IN || q == TH_BUCKET_SHARE_DF) {
++					bool is_user = (get_threadtask(active) != kernel_task);
++					int16_t pri = active->sched_pri;
++					if (best_cpu == -1 || (is_user && !best_is_user) ||
++					    (is_user == best_is_user && (q < best_qos || (q == best_qos && pri > best_pri)))) {
++						best_qos = q;
++						best_pri = pri;
++						best_is_user = is_user;
++						best_cpu = cpuid;
++					}
 +				}
 +			}
 +			if (best_cpu != -1) {

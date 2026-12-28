@@ -31,7 +31,7 @@ tb710fu-gop=1 offline-legacy-gop=1 offline-legacy-validate=1
 offline-legacy-transfer=1 offline-legacy-pm=1 offline-legacy-phase=4
 offline-legacy-register=1 offline-legacy-cpu-present=1
 vsync=120 vsync-fixed=1
-adsp=2 battery=1 usb-sdp-ma=2000
+adsp=2 battery=1
 gpu-metal=1 gpu-power=9 gpu-addon=1 fb-half=2
 text-fixup0=dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5
 tb710fu-touch=3 tb710fu-keys=1
@@ -63,7 +63,8 @@ tb710fu-touch=3 tb710fu-keys=1
 > already passes `--no-data-reset`; only reach for the lower-level
 > `package_pl16_v6.py` when a reset is genuinely wanted.
 | `apfs-boot-shim=1` | `1` | Stages `/usr/libexec/apfs_boot_util` shim from the addon. |
-| `disable-watchdogd=1` | `1` | Writes `launchd` override and arms the kernel guard suppressing `watchdogd` critical-exit panics. |
+| `disable-watchdogd=1` | `1` | Arms the kernel guard for a critical exit by `watchdogd` on this board. Leaves the launchd database and Remote Login untouched. |
+| `disable-jobs` | absent | Optional comma-separated first-boot job labels. Only seeds a missing launchd database. Existing XML or binary preferences win. |
 | `aks=1 aks-sls=3` | `1 / 3` | Enables `AppleKeyStore` software state provider. |
 | `no-lc=1` | `1` | Skips launch constraints enforcement for unsigned/port daemons. |
 | `smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1` | `1` | Enables 8-core SMP bring-up and SPI/self IPI delivery. |
@@ -95,7 +96,8 @@ tb710fu-touch=3 tb710fu-keys=1
 |---|---|---|
 | `adsp=2` | `2` | Boots SM8650 ADSP (`adsp.mbn` + `adsp_dtb.mbn` from addon) and brings up SMEM/SMP2P/IPCC/PMIC GLINK (`adsp=1` is read-only probe). |
 | `battery=1` | `1` | Publishes `IOPMPowerSource` from `qcom_battmgr` over PMIC GLINK. |
-| `usb-sdp-ma=2000` | `2000` | Requests 2000 mA USB input current limit via battmgr. |
+| `usb-sdp-ma` | omitted | After USB 2.0 configuration, automatic SDP input requests are bounded by the firmware maximum and 500 mA. Set `usb-sdp-ma=0` to leave the firmware limit unchanged. |
+| `armcpu-psci-idle` | `1` | Allows secondary cores to power down when the panel is off. Set `armcpu-psci-idle=0` to disable this idle path. |
 
 ### Prelinked Peripheral Drivers (Opt-In)
 | Subsystem | Boot Argument(s) | Status |

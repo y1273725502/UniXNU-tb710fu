@@ -19,7 +19,11 @@
 #include "Tb710fuInputHardware.h"
 #include "Tb710fuKeys.h"
 #include "Tb710fuNvt.h"
+#include "Tb710fuPogoGestures.h"
+#include "Tb710fuCps8601.h"
 #include "Tb710fuNvtFirmware.h"
+#include "Tb710fuPogoTrackpad.h"
+#include "Tb710fuPogoLed.h"
 #include "Tb710fuSpmi.h"
 #include "Tb710fuTracker.h"
 
@@ -327,6 +331,7 @@ struct nvt_model {
     uint8_t memory[0x200000];
     uint32_t page;
     unsigned transfers;
+    unsigned pen_writes, pen_accept_at;
     int fail;
 };
 
@@ -346,6 +351,10 @@ static int nvt_model_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
         address = model->page + (uint32_t)(tx[0] & 0x7Fu);
         if (address + len - 1u > sizeof(model->memory)) return -1;
         memcpy(&model->memory[address], &tx[1], len - 1u);
+        if (address == TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_HOST_CMD &&
+            len == 3u && tx[1] == TB710FU_NVT_HOST_CMD_PEN) {
+            if (++model->pen_writes == model->pen_accept_at) model->memory[address] = 0;
+        }
         return 0;
     }
     address = model->page + (uint32_t)(tx[0] & 0x7Fu);
@@ -398,6 +407,48 @@ static void nvt_make_frame(struct nvt_model *model, uint32_t event_buf, unsigned
     frame[peek + TB710FU_NVT_PEEK_TYPE] = (uint8_t)type;
 }
 
+static void test_nvt_resume_recovery(void)
+{
+    struct tb710fu_nvt_resume resume = {0};
+    struct tb710fu_nvt_point points[TB710FU_NVT_MAX_CONTACTS];
+    uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES] = {0};
+    unsigned i;
+    int count;
+
+    memset(report, 0x77, 6);
+    count = tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
+                                      points, TB710FU_NVT_MAX_CONTACTS);
+    CHECK_EQ(count, TB710FU_NVT_ERR_FRAME);
+    for (i = 0; i < 10u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+
+    resume.armed = 1;
+    for (i = 0; i < 9u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, TB710FU_NVT_ERR_BUS, 0), 0);
+    CHECK_EQ(resume.streak, 0u);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, 0xfdu), 0);
+    CHECK_EQ(resume.streak, 0u);
+    for (i = 0; i < 9u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 1);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 1);
+    CHECK_EQ(resume.streak, 10u);
+
+    /* A partial marker is a normal idle report. It ends the wake window. */
+    report[5] = 0u;
+    count = tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
+                                      points, TB710FU_NVT_MAX_CONTACTS);
+    CHECK_EQ(count, 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(resume.armed, 0);
+    CHECK_EQ(resume.streak, 0u);
+    resume.armed = 1;
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, 1, 0x09u), 0);
+    CHECK_EQ(resume.armed, 0);
+}
+
 static void test_nvt(void)
 {
     static struct nvt_model model;
@@ -421,6 +472,28 @@ static void test_nvt(void)
              TB710FU_NVT_OK);
     CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, 2u, rx, sizeof(rx)),
              TB710FU_NVT_ERR_PARAM);
+
+    model.pen_accept_at = 2;
+    CHECK_EQ(tb710fu_nvt_set_pen_support(&chip, 1), TB710FU_NVT_OK);
+    CHECK_EQ(model.pen_writes, 2u);
+    CHECK_EQ(model.memory[chip.event_buf + TB710FU_NVT_EVENT_HOST_CMD + 1], 1u);
+    model.pen_writes = 0;
+    model.pen_accept_at = 1;
+    CHECK_EQ(tb710fu_nvt_set_pen_support(&chip, 0), TB710FU_NVT_OK);
+    CHECK_EQ(model.pen_writes, 1u);
+    CHECK_EQ(model.memory[chip.event_buf + TB710FU_NVT_EVENT_HOST_CMD + 1], 0u);
+    model.pen_writes = 0;
+    model.pen_accept_at = 0;
+    CHECK_EQ(tb710fu_nvt_set_pen_support(&chip, 1), TB710FU_NVT_ERR_TIMEOUT);
+    CHECK_EQ(model.pen_writes, 5u);
+    for (int searching = 0; searching <= 1; ++searching) {
+        model.pen_writes = 0;
+        model.pen_accept_at = 2;
+        CHECK_EQ(tb710fu_nvt_set_pen_pairing(&chip, searching), TB710FU_NVT_OK);
+        CHECK_EQ(model.pen_writes, 2u);
+        CHECK_EQ(model.memory[chip.event_buf + TB710FU_NVT_EVENT_HOST_CMD + 1], searching ? 2 : 3);
+    }
+    model.pen_accept_at = 0;
 
     {
         uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES] = {
@@ -633,6 +706,188 @@ static void test_tracker(void)
 }
 
 /* =================================== HID =================================== */
+
+static void test_cps8601(void)
+{
+    struct tb710fu_cps_sample sample;
+    uint8_t ask[] = {0x84, 2, 1, 0, 67};
+    unsigned i;
+    CHECK_EQ(tb710fu_cps_hall_mask(1, 1), 0);
+    CHECK_EQ(tb710fu_cps_hall_mask(0, 1), 1);
+    CHECK_EQ(tb710fu_cps_hall_mask(1, 0), 2);
+    CHECK_EQ(tb710fu_cps_hall_mask(0, 0), 3);
+    CHECK_EQ(tb710fu_cps_hall_mask(-1, 0), -1);
+    CHECK_EQ(tb710fu_cps_hall_mask(0, 2), -1);
+    CHECK_EQ(tb710fu_cps_decode(0x0186, 32, ask, 5, &sample), TB710FU_CPS_UNRECOGNIZED);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0, ask, 5, &sample), TB710FU_CPS_IDLE);
+    for (i = 0; i < 5; ++i)
+        CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, i, &sample), TB710FU_CPS_UNRECOGNIZED);
+    for (i = 0; i <= 6; ++i) {
+        ask[2] = (uint8_t)i;
+        CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 5, &sample), TB710FU_CPS_STATUS);
+        CHECK_EQ(sample.charge, i);
+        CHECK_EQ(sample.percent, 67);
+    }
+    ask[2] = 7;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 5, &sample), TB710FU_CPS_UNRECOGNIZED);
+    ask[2] = 2;
+    ask[4] = 101;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 5, &sample), TB710FU_CPS_UNRECOGNIZED);
+    ask[4] = 100;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 5, &sample), TB710FU_CPS_STATUS);
+    CHECK_EQ(sample.charge, TB710FU_CPS_FULL);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0x220, ask, 5, &sample), TB710FU_CPS_FAULT);
+    CHECK_EQ(sample.percent, -1);
+    CHECK_EQ(sample.charge, TB710FU_CPS_UNKNOWN);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0x420, ask, 5, &sample), TB710FU_CPS_FAULT);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0x820, ask, 5, &sample), TB710FU_CPS_FAULT);
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 0x60, ask, 5, &sample), TB710FU_CPS_STOP);
+    ask[1] = 1;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 2, &sample), TB710FU_CPS_IDENTITY);
+    ask[1] = 3;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 2, &sample), TB710FU_CPS_STOP);
+    ask[1] = 4;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 2, &sample), TB710FU_CPS_NOTICE);
+    ask[0] = 0;
+    CHECK_EQ(tb710fu_cps_decode(0x8601, 32, ask, 2, &sample), TB710FU_CPS_UNRECOGNIZED);
+}
+
+static void test_nvt_pen(void)
+{
+    /* The point report excludes the SPI address byte. A pen starts at byte 65. */
+    uint8_t report[108] = {0};
+    const uint8_t sample[14] = {
+        0x01, 0x12, 0x34, 0x07, 0x89, 0x03, 0x21, 0xf6, 0x0a, 0, 0, 3, 80, 0
+    };
+    uint8_t hid[TB710FU_HID_PEN_BYTES];
+    struct tb710fu_nvt_pen pen;
+    uint8_t *p = report + 65;
+
+    memcpy(p, sample, sizeof(sample));
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, 78u, &pen), TB710FU_NVT_ERR_PARAM);
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_CONTACT);
+    CHECK_EQ(pen.x, 0x1234u);
+    CHECK_EQ(pen.y, 0x0789u);
+    CHECK_EQ(pen.pressure, 0x321u);
+    CHECK_EQ(pen.tilt_x, -10);
+    CHECK_EQ(pen.tilt_y, 10);
+    CHECK_EQ(tb710fu_hid_pen_report(1, 1, pen.btn1, pen.btn2, pen.x, pen.y, pen.pressure,
+                                    pen.tilt_x, pen.tilt_y, hid, sizeof(hid)), sizeof(hid));
+    CHECK_EQ(hid[0], TB710FU_HID_PEN_REPORT_ID);
+    CHECK_EQ(hid[1], 0x37u); /* Both barrel switches, Tip, In Range and Button 1. */
+    CHECK_EQ(hid[6], 0x21u);
+    CHECK_EQ(hid[7], 3u);
+    CHECK_EQ(hid[8], 0xf6u);
+    CHECK_EQ(hid[9], 0x0au);
+
+    /* Report 4 keeps the original five switches and the X/Y byte offsets. */
+    {
+        static const uint8_t switches[] = {
+            0x75, 1, 0x95, 5, 0x81, 2,          /* five one-bit digitizer fields */
+            0x05, 9, 0x09, 1, 0x95, 1, 0x81, 2, /* Button 1 at bit 5 */
+            0x75, 2, 0x81, 3, 0x05, 1           /* two constant bits, then Desktop */
+        };
+        static const uint8_t stroke[][3] = {
+            /* range, tip, flags */
+            {1, 0, 0x10}, {1, 1, 0x31}, {1, 1, 0x31}, {1, 0, 0x10}, {0, 0, 0},
+            {1, 1, 0x31}, {0, 0, 0}, /* direct exit while dragging */
+            {0, 1, 0x01}             /* stale Tip alone must not assert Button 1 */
+        };
+        unsigned i;
+        CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_pen_descriptor,
+                                        tb710fu_hid_pen_descriptor_bytes, 4u), 72u);
+        CHECK(contains_bytes(tb710fu_hid_pen_descriptor, tb710fu_hid_pen_descriptor_bytes,
+                             switches, sizeof(switches)));
+        for (i = 0; i < sizeof(stroke) / sizeof(stroke[0]); ++i) {
+            const uint16_t x = (uint16_t)(0x1200u + i);
+            CHECK_EQ(tb710fu_hid_pen_report(stroke[i][0], stroke[i][1], 0, 0, x, 0x789u,
+                                            stroke[i][1], 0, 0, hid, sizeof(hid)), 10u);
+            CHECK_EQ(hid[0], 4u);
+            CHECK_EQ(hid[1], stroke[i][2]);
+            CHECK_EQ(hid[2] | (hid[3] << 8), x);
+            CHECK_EQ(hid[4] | (hid[5] << 8), 0x789u);
+        }
+    }
+
+    /* Haptic uplink carries a 13-bit pressure sample. Test both boundaries
+     * and a value in the upper half, through the HID report and descriptor. */
+    {
+        static const uint16_t raw[] = {4095u, 4096u, 6251u, 8191u, 65535u};
+        const uint8_t maximum[] = {0x26u, 0xffu, 0x1fu};
+        unsigned i;
+        for (i = 0; i + sizeof(maximum) <= tb710fu_hid_pen_descriptor_bytes; ++i)
+            if (!memcmp(tb710fu_hid_pen_descriptor + i, maximum, sizeof(maximum))) break;
+        CHECK(i + sizeof(maximum) <= tb710fu_hid_pen_descriptor_bytes);
+        for (i = 0; i < sizeof(raw) / sizeof(raw[0]); ++i) {
+            uint16_t expect = raw[i] > 8191u ? 8191u : raw[i];
+            p[5] = (uint8_t)(raw[i] >> 8);
+            p[6] = (uint8_t)raw[i];
+            CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+            CHECK_EQ(pen.pressure, expect);
+            CHECK_EQ(tb710fu_hid_pen_report(1, 1, 0, 0, pen.x, pen.y, raw[i], 0, 0,
+                                            hid, sizeof(hid)), sizeof(hid));
+            CHECK_EQ(hid[6], (uint8_t)expect);
+            CHECK_EQ(hid[7], (uint8_t)(expect >> 8));
+        }
+    }
+
+    p[0] = 0xf0u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_IDENTITY);
+    CHECK_EQ(pen.x, 0u);
+    CHECK_EQ(pen.pressure, 0u);
+    p[0] = 0x01u;
+    p[5] = p[6] = p[11] = 0u;
+    p[10] = 5u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_HOVER);
+    CHECK_EQ(pen.distance, 5u);
+    p[7] = 127u;
+    p[8] = 128u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.tilt_x, 60);
+    CHECK_EQ(pen.tilt_y, -60);
+    CHECK_EQ(tb710fu_hid_pen_report(1, 0, 0, 0, pen.x, pen.y, pen.pressure,
+                                    pen.tilt_x, pen.tilt_y, hid, sizeof(hid)), sizeof(hid));
+    CHECK_EQ(hid[1], 0x10u);
+    CHECK_EQ(hid[6] | hid[7], 0);
+    CHECK_EQ(hid[8], 60u);
+    CHECK_EQ(hid[9], 0xc4u);
+    p[10] = 0u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_OUT_OF_RANGE);
+    p[0] = 0xffu;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_ABSENT);
+    p[0] = 0x02u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_UNKNOWN);
+    p[0] = 0xf1u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_IDENTITY);
+    CHECK_EQ(pen.x, 0u);
+    p[0] = 0xffu;
+    report[0] = 30u << 3;
+    report[1] = 5u;
+    report[2] = 1u;
+    CHECK(!tb710fu_nvt_pen_notification(report, 2u));
+    CHECK(tb710fu_nvt_pen_notification(report, sizeof(report)));
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_DETECTED);
+    report[2] = 2u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_ENTERED);
+    memcpy(p, sample, sizeof(sample));
+    report[2] = 0u;
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 0);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_OUT_OF_RANGE);
+    CHECK_EQ(pen.pressure, 0u);
+    report[1] = 4u;
+    CHECK(!tb710fu_nvt_pen_notification(report, sizeof(report)));
+    CHECK_EQ(tb710fu_nvt_decode_pen(report, sizeof(report), &pen), 1);
+    CHECK_EQ(pen.kind, TB710FU_NVT_PEN_CONTACT);
+}
 
 static void test_hid(void)
 {
@@ -1210,19 +1465,992 @@ static void test_backlight_panel(void)
     CHECK_EQ(model.level[1], 2040u);
 }
 
-/* =================================== main ================================== */
+/* ============================ Pogo keyboard ============================== */
+
+static void test_pogo_keyboard_descriptor(void)
+{
+    static const uint8_t boot_layout[] = {
+        0x05u, 0x01u, 0x09u, 0x06u, 0xA1u, 0x01u,   /* Desktop / Keyboard */
+        0x05u, 0x07u, 0x19u, 0xE0u, 0x29u, 0xE7u,   /* modifiers 0xE0..0xE7 */
+    };
+    static const uint8_t led_output[] = {
+        0x05u, 0x08u,                                /* Usage Page (LEDs) */
+        0x19u, 0x01u, 0x29u, 0x05u,                  /* Num Lock..Kana */
+        0x15u, 0x00u, 0x25u, 0x01u,                  /* Logical 0..1 */
+        0x95u, 0x05u, 0x75u, 0x01u, 0x91u, 0x02u,   /* 5 data bits */
+        0x95u, 0x01u, 0x75u, 0x03u, 0x91u, 0x03u,   /* 3 constant pad bits */
+    };
+    uint8_t led = 0u;
+
+    /* The input half is the 8-byte boot keyboard report plus one Consumer
+     * media byte (5 data bits + 3 constant bits); LED Output stays 1 byte. */
+    CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_keyboard_descriptor,
+                                     tb710fu_hid_keyboard_descriptor_bytes, 0u),
+             TB710FU_HID_KEYBOARD_BYTES * 8u);
+    /* The LED output half is what lets macOS deliver Caps Lock feedback. */
+    CHECK_EQ(tb710fu_hid_report_output_bits(tb710fu_hid_keyboard_descriptor,
+                                            tb710fu_hid_keyboard_descriptor_bytes, 0u),
+             TB710FU_HID_KEYBOARD_LED_BYTES * 8u);
+    CHECK(contains_bytes(tb710fu_hid_keyboard_descriptor,
+                         tb710fu_hid_keyboard_descriptor_bytes,
+                         boot_layout, sizeof(boot_layout)));
+    CHECK(contains_bytes(tb710fu_hid_keyboard_descriptor,
+                         tb710fu_hid_keyboard_descriptor_bytes,
+                         led_output, sizeof(led_output)));
+
+    CHECK_EQ(tb710fu_hid_keyboard_led_report(TB710FU_HID_KEYBOARD_LED_CAPS, &led, 1u), 1u);
+    CHECK_EQ(led, 0x02u);
+    CHECK_EQ(tb710fu_hid_keyboard_led_report(0xFFu, &led, 1u), 1u);
+    CHECK_EQ(led, 0x1Fu);
+    CHECK_EQ(tb710fu_hid_keyboard_led_report(0u, &led, 0u), 0u);
+}
+
+static void test_pogo_key_mm(const uint16_t u0, const uint16_t u1,
+                             struct tb710fu_pogo_key_state *st)
+{
+    uint8_t pay[6] = {0x12u, 0u,
+                      (uint8_t)(u0 & 0xFFu), (uint8_t)(u0 >> 8),
+                      (uint8_t)(u1 & 0xFFu), (uint8_t)(u1 >> 8)};
+    (void)tb710fu_pogo_key_on_mmkey(st, pay, sizeof(pay));
+}
+
+static unsigned test_pogo_key_mm_flags(const uint16_t u0, const uint16_t u1,
+                                       struct tb710fu_pogo_key_state *st)
+{
+    uint8_t pay[6] = {0x12u, 0u,
+                      (uint8_t)(u0 & 0xFFu), (uint8_t)(u0 >> 8),
+                      (uint8_t)(u1 & 0xFFu), (uint8_t)(u1 >> 8)};
+    return tb710fu_pogo_key_on_mmkey(st, pay, sizeof(pay));
+}
+
+static void test_pogo_key_state_machine(void)
+{
+    struct tb710fu_pogo_key_state st;
+    uint8_t rep[TB710FU_HID_KEYBOARD_BYTES];
+    const uint8_t kp_a[9] = {0x11u, 0u, 0x02u, 0x04u, 0u, 0u, 0u, 0u, 0u}; /* Shift + A */
+    unsigned flags;
+
+    tb710fu_pogo_key_init(&st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(NULL, rep, sizeof(rep)), 0u);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, NULL, sizeof(rep)), 0u);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep) - 1u), 0u);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), TB710FU_HID_KEYBOARD_BYTES);
+    CHECK(memcmp(rep, (uint8_t[9]){0}, sizeof(rep)) == 0);
+
+    /* Plain typing keeps the 8-byte boot layout and leaves consumer byte 0. */
+    tb710fu_pogo_key_on_keypress(&st, kp_a, sizeof(kp_a));
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[0], 0x02u);
+    CHECK_EQ(rep[2], 0x04u);
+    CHECK_EQ(rep[8], 0u);
+
+    /* Coexistence: Shift+A held while Volume Up arrives keeps both. */
+    test_pogo_key_mm(0x00E9u, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], TB710FU_HID_KB_CSMR_VOL_UP);
+    CHECK_EQ(rep[0], 0x02u);
+    CHECK_EQ(rep[2], 0x04u);
+    test_pogo_key_mm(0u, 0u, &st);
+    {
+        const uint8_t kp_up[9] = {0x11u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        tb710fu_pogo_key_on_keypress(&st, kp_up, sizeof(kp_up));
+    }
+
+    /* Standard media keys emit Consumer bits only. */
+    test_pogo_key_mm(0x00E9u, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], TB710FU_HID_KB_CSMR_VOL_UP);
+    CHECK_EQ(rep[0], 0u);
+    CHECK_EQ(rep[2], 0u);
+    test_pogo_key_mm(0x00E9u, 0x006Fu, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], TB710FU_HID_KB_CSMR_VOL_UP | TB710FU_HID_KB_CSMR_BRIGHT_UP);
+    test_pogo_key_mm(0u, 0x006Fu, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], TB710FU_HID_KB_CSMR_BRIGHT_UP);
+    test_pogo_key_mm(0x00E2u, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], TB710FU_HID_KB_CSMR_MUTE);
+    test_pogo_key_mm(0x00EAu, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], TB710FU_HID_KB_CSMR_VOL_DOWN);
+    test_pogo_key_mm(0x0070u, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], TB710FU_HID_KB_CSMR_BRIGHT_DOWN);
+
+    /* Special chords: search, lock screen, and standard macOS full screen. */
+    test_pogo_key_mm(0x0393u, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], 0u);
+    CHECK_EQ(rep[0], 0x08u);
+    CHECK_EQ(rep[2], 0x2Cu);
+    test_pogo_key_mm(0x038Eu, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], 0u);
+    CHECK_EQ(rep[0], 0x09u);
+    CHECK_EQ(rep[2], 0x14u);
+    test_pogo_key_mm(0x0394u, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], 0u);
+    CHECK_EQ(rep[0], 0x09u);
+    CHECK_EQ(rep[2], 0x09u);
+    /* Unmapped Lenovo vendor codes do not emit bogus keyboard/consumer codes. */
+    test_pogo_key_mm(0x0391u, 0u, &st);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], 0u);
+    CHECK_EQ(rep[0], 0u);
+    CHECK_EQ(rep[2], 0u);
+    test_pogo_key_mm(0u, 0u, &st);
+
+    /* Star toggle: fires once per fresh press, never to OS, never on repeat. */
+    flags = test_pogo_key_mm_flags(0x0398u, 0u, &st);
+    CHECK_EQ(flags, TB710FU_POGO_KEY_FLAG_FN_TOGGLED);
+    CHECK_EQ(st.fn_mode, 1);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[8], 0u);
+    flags = test_pogo_key_mm_flags(0x0398u, 0u, &st);
+    CHECK_EQ(flags, 0u);
+    CHECK_EQ(st.fn_mode, 1);
+    /* Fn mode: all nine F positions and 0x46 -> F7 (0x40). */
+    test_pogo_key_mm(0x00E2u, 0u, &st);
+    tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+    CHECK_EQ(rep[2], 0x3Au); /* F1 */
+    test_pogo_key_mm(0x00EAu, 0u, &st);
+    tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+    CHECK_EQ(rep[2], 0x3Bu); /* F2 */
+    test_pogo_key_mm(0x00E9u, 0u, &st);
+    tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+    CHECK_EQ(rep[2], 0x3Cu); /* F3 */
+    test_pogo_key_mm(0x0391u, 0u, &st);
+    tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+    CHECK_EQ(rep[2], 0x3Du); /* F4 */
+    test_pogo_key_mm(0x0070u, 0u, &st);
+    tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+    CHECK_EQ(rep[2], 0x3Eu); /* F5 */
+    test_pogo_key_mm(0x006Fu, 0u, &st);
+    tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+    CHECK_EQ(rep[2], 0x3Fu); /* F6 */
+    test_pogo_key_mm(0x0394u, 0u, &st);
+    tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+    CHECK_EQ(rep[2], 0x41u); /* F8 */
+    test_pogo_key_mm(0x0395u, 0u, &st);
+    tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+    CHECK_EQ(rep[2], 0x42u); /* F9 */
+    test_pogo_key_mm(0u, 0u, &st);
+    {
+        const uint8_t kp_f7[9] = {0x11u, 0u, 0u, 0x46u, 0u, 0u, 0u, 0u, 0u};
+        tb710fu_pogo_key_on_keypress(&st, kp_f7, sizeof(kp_f7));
+        tb710fu_pogo_key_build_report(&st, rep, sizeof(rep));
+        CHECK_EQ(rep[2], 0x40u); /* F7 */
+    }
+
+    /* Busy guard: 0x46 held blocks star toggle. */
+    flags = test_pogo_key_mm_flags(0x0398u, 0u, &st);
+    CHECK_EQ(flags, 0u);
+    CHECK_EQ(st.fn_mode, 1); /* still FnMode */
+    test_pogo_key_mm(0u, 0u, &st);
+    {
+        const uint8_t kp_up[9] = {0x11u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        tb710fu_pogo_key_on_keypress(&st, kp_up, sizeof(kp_up)); /* release 0x46 */
+    }
+    /* Busy guard: held F-row media key blocks star toggle. */
+    test_pogo_key_mm(0x00E9u, 0u, &st);
+    flags = test_pogo_key_mm_flags(0x00E9u, 0x0398u, &st);
+    CHECK_EQ(flags, 0u);
+    CHECK_EQ(st.fn_mode, 1);
+    /* Releasing F-row while star remains held must NOT toggle late. */
+    flags = test_pogo_key_mm_flags(0x0398u, 0u, &st);
+    CHECK_EQ(flags, 0u);
+    CHECK_EQ(st.fn_mode, 1);
+    /* Releasing star and pressing again with idle row toggles back to media. */
+    test_pogo_key_mm(0u, 0u, &st);
+    flags = test_pogo_key_mm_flags(0x0398u, 0u, &st);
+    CHECK_EQ(flags, TB710FU_POGO_KEY_FLAG_FN_TOGGLED);
+    CHECK_EQ(st.fn_mode, 0);
+    test_pogo_key_mm(0u, 0u, &st);
+    /* Star arriving simultaneously with an F-row key is also busy. */
+    flags = test_pogo_key_mm_flags(0x0398u, 0x00E2u, &st);
+    CHECK_EQ(flags, 0u);
+    CHECK_EQ(st.fn_mode, 0);
+    test_pogo_key_mm(0u, 0u, &st);
+
+    /* Touchpad toggle edge flag and dedup. */
+    flags = test_pogo_key_mm_flags(0x0392u, 0u, &st);
+    CHECK_EQ(flags, TB710FU_POGO_KEY_FLAG_TP_TOGGLED);
+    CHECK_EQ(test_pogo_key_mm_flags(0x0392u, 0u, &st), 0u);
+    test_pogo_key_mm(0u, 0u, &st);
+
+    /* Release all preserves Fn lock; dedup respects 6KRO. */
+    st.fn_mode = 1;
+    tb710fu_pogo_key_on_keypress(&st, kp_a, sizeof(kp_a));
+    test_pogo_key_mm(0x00E9u, 0u, &st); /* F3 = 0x3C */
+    tb710fu_pogo_key_release_all(&st);
+    CHECK_EQ(st.fn_mode, 1);
+    CHECK_EQ(tb710fu_pogo_key_build_report(&st, rep, sizeof(rep)), 9u);
+    CHECK_EQ(rep[0], 0u);
+    CHECK_EQ(rep[2], 0u);
+    CHECK_EQ(rep[8], 0u);
+    st.fn_mode = 0;
+}
+
+static void mt2_decode_finger(const uint8_t *finger, int *x, int *y,
+                              unsigned *type, unsigned *state,
+                              unsigned *identifier, unsigned *angle)
+{
+    int decoded_x = (int)((unsigned)finger[0] | ((unsigned)(finger[1] & 0x1Fu) << 8));
+    int decoded_y = (int)(((unsigned)finger[1] >> 5) | ((unsigned)finger[2] << 3) |
+                          ((unsigned)(finger[3] & 0x03u) << 11));
+    if (decoded_x & 0x1000) decoded_x -= 0x2000;
+    if (decoded_y & 0x1000) decoded_y -= 0x2000;
+    *x = decoded_x;
+    *y = decoded_y;
+    *type = (finger[3] >> 2) & 0x07u;
+    *state = (finger[3] >> 5) & 0x07u;
+    *identifier = finger[8] & 0x0Fu;
+    *angle = (finger[8] >> 5) & 0x07u;
+}
+
+static void mt2_contact(struct tb710fu_pogo_tp_contact *contact, unsigned id,
+                        unsigned tip, unsigned x, unsigned y)
+{
+    contact->id = (uint8_t)id;
+    contact->tip = (uint8_t)tip;
+    contact->x = (uint16_t)x;
+    contact->y = (uint16_t)y;
+}
+
+static void test_pogo_trackpad_descriptor(void)
+{
+    static const uint8_t touchpad_collection[] = {
+        0x05u, 0x0Du, 0x09u, 0x05u, 0xA1u, 0x01u
+    };
+
+    CHECK_EQ(tb710fu_pogo_tp_descriptor_bytes, 154u);
+    CHECK_EQ(tb710fu_hid_report_bits(tb710fu_pogo_tp_descriptor,
+                                     tb710fu_pogo_tp_descriptor_bytes, 0x02u),
+             TB710FU_MT2_FIRST_PAYLOAD_BITS);
+    CHECK_EQ(tb710fu_hid_report_bits(tb710fu_pogo_tp_descriptor,
+                                     tb710fu_pogo_tp_descriptor_bytes, 0x31u),
+             TB710FU_MT2_REPORT_MAX * 8u);
+    CHECK_EQ(tb710fu_hid_report_bits(tb710fu_pogo_tp_descriptor,
+                                     tb710fu_pogo_tp_descriptor_bytes, 0x3Fu),
+             16u * 8u);
+    CHECK_EQ(tb710fu_hid_report_bits(tb710fu_pogo_tp_descriptor,
+                                     tb710fu_pogo_tp_descriptor_bytes, 0x44u),
+             0x056Bu * 8u);
+    CHECK(contains_bytes(tb710fu_pogo_tp_descriptor,
+                         tb710fu_pogo_tp_descriptor_bytes,
+                         touchpad_collection, sizeof(touchpad_collection)));
+}
+
+static uint32_t mt_header_ts21(const uint8_t *report)
+{
+    return (uint32_t)((unsigned)report[1] | ((unsigned)report[2] << 8) |
+                      ((unsigned)report[3] << 16)) >> 3;
+}
+
+static void test_pogo_trackpad_reports(void)
+{
+    struct tb710fu_pogo_tp_state state;
+    struct tb710fu_pogo_tp_contact contacts[4];
+    struct tb710fu_pogo_tp_report reports[TB710FU_POGO_TP_MAX_REPORTS];
+    int x, y;
+    unsigned type, finger_state, identifier, angle;
+    unsigned n;
+    uint64_t t = 1000000000ull;
+
+    tb710fu_pogo_tp_init(&state);
+    mt2_contact(&contacts[0], 3u, 1u, 0u, 0u);
+    n = tb710fu_pogo_tp_feed(&state, t, contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(reports[0].length, 13u); /* 4-byte MTCompactV7 header + 9 */
+    CHECK_EQ(reports[0].bytes[0], 0x31u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), 0u);
+    CHECK_EQ(reports[0].bytes[4], 0x81u);
+    CHECK_EQ(reports[0].bytes[5], 0xD7u);
+    CHECK_EQ(reports[0].bytes[6], 0xF9u);
+    CHECK_EQ(reports[0].bytes[7], 0x6Bu);  /* type 2, state Start(3) */
+    CHECK_EQ(reports[0].bytes[8], 100u);
+    CHECK_EQ(reports[0].bytes[9], 100u);
+    CHECK_EQ(reports[0].bytes[10], 30u);
+    CHECK_EQ(reports[0].bytes[11], 10u);   /* light touch pressure */
+    CHECK_EQ(reports[0].bytes[12], 0x81u); /* slot 1, neutral angle bits 4 */
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK_EQ(x, -2175);
+    CHECK_EQ(y, -50);
+    CHECK_EQ(2 * x, -4350);
+    CHECK_EQ(2 * y + 5000, 4900);
+    CHECK_EQ(type, TB710FU_MT2_FINGER_INDEX);
+    CHECK_EQ(finger_state, TB710FU_MT2_STATE_START);
+    CHECK_EQ(identifier, 1u);
+    CHECK_EQ(angle, 4u);
+    CHECK_EQ(state.active, (uint16_t)(1u << 3));
+
+    /* Burst frames within the same millisecond still advance ts21 by +1 ms. */
+    n = tb710fu_pogo_tp_feed(&state, t + 200000ull, contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), 1u);
+
+    /* Moving the same contact stays Active and reaches the opposite corner. */
+    mt2_contact(&contacts[0], 3u, 1u, TB710FU_POGO_TP_X_MAX, TB710FU_POGO_TP_Y_MAX);
+    n = tb710fu_pogo_tp_feed(&state, t + 100000000ull, contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(reports[0].length, 13u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), 100u);
+    CHECK_EQ(reports[0].bytes[7], 0x8Au);  /* type 2, Active(4) */
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK_EQ(x, 2175);
+    CHECK_EQ(y, -2500);
+    CHECK_EQ(identifier, 1u);
+    CHECK_EQ(angle, 4u);
+    CHECK_EQ(finger_state, TB710FU_MT2_STATE_ACTIVE);
+
+    /* A second contact gets slot 2 while the first keeps slot 1. */
+    mt2_contact(&contacts[1], 5u, 1u, 1605u, 939u);
+    n = tb710fu_pogo_tp_feed(&state, t + 200000000ull, contacts, 2u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(reports[0].length, 22u);
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK_EQ(identifier, 1u);
+    CHECK_EQ(finger_state, TB710FU_MT2_STATE_ACTIVE);
+    mt2_decode_finger(&reports[0].bytes[13], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK_EQ(identifier, 2u);
+    CHECK_EQ(angle, 4u);
+    CHECK_EQ(finger_state, TB710FU_MT2_STATE_START);
+    CHECK_EQ(x, -1);
+    CHECK_EQ(y, -1274);
+    CHECK_EQ(2 * y + 5000, 2452);
+
+    /* Dropping slot 1 leaves slot 2 Active and appends Stop for slot 1. */
+    n = tb710fu_pogo_tp_feed(&state, t + 300000000ull, &contacts[1], 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(reports[0].length, 22u);
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK_EQ(identifier, 2u);
+    CHECK_EQ(finger_state, TB710FU_MT2_STATE_ACTIVE);
+    mt2_decode_finger(&reports[0].bytes[13], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK_EQ(identifier, 1u);
+    CHECK_EQ(finger_state, TB710FU_MT2_STATE_STOP);
+    CHECK_EQ(x, 2175);
+    CHECK_EQ(y, -2500);
+    CHECK_EQ(reports[0].bytes[17], 0u);
+    CHECK_EQ(reports[0].bytes[20], 0u);
+    CHECK_EQ(state.active, (uint16_t)(1u << 5));
+
+    /* Tip=0 release emits Stop (400 ms) then an empty 4-byte frame (401 ms). */
+    mt2_contact(&contacts[0], 5u, 0u, 1605u, 939u);
+    n = tb710fu_pogo_tp_feed(&state, t + 400000000ull, contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 2u);
+    CHECK_EQ(reports[0].length, 13u);
+    CHECK_EQ(reports[0].bytes[0], 0x31u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), 400u);
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK_EQ(finger_state, TB710FU_MT2_STATE_STOP);
+    CHECK_EQ(identifier, 2u);
+    CHECK_EQ(angle, 4u);
+    CHECK_EQ(reports[0].bytes[8], 0u);
+    CHECK_EQ(reports[0].bytes[11], 0u);
+    CHECK_EQ(reports[1].length, TB710FU_MT2_HEADER_BYTES);
+    CHECK_EQ(reports[1].bytes[0], 0x31u);
+    CHECK_EQ(mt_header_ts21(reports[1].bytes), 401u);
+    CHECK_EQ(state.active, 0u);
+    CHECK_EQ(state.slot_id[5], 0u);
+
+    /* A brand-new contact on the next frame avoids retired slot 2. */
+    mt2_contact(&contacts[0], 9u, 1u, 1000u, 500u);
+    n = tb710fu_pogo_tp_feed(&state, t + 402000000ull, contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK(identifier != 2u);   /* slot 2 was in retired_last and is skipped */
+    CHECK(identifier >= 1u && identifier <= TB710FU_MT2_MAX_FINGERS);
+
+    /* Repeated release entries for an already lifted id produce no report. */
+    mt2_contact(&contacts[0], 9u, 0u, 1000u, 500u);
+    (void)tb710fu_pogo_tp_feed(&state, t + 500000000ull, contacts, 1u, 0u, reports);
+    n = tb710fu_pogo_tp_feed(&state, t + 500000000ull, contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 0u);
+
+    /* Button-only edges are 4-byte header reports with button in bit 0. */
+    tb710fu_pogo_tp_init(&state);
+    n = tb710fu_pogo_tp_feed(&state, t, NULL, 0u, 1u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(reports[0].length, TB710FU_MT2_HEADER_BYTES);
+    CHECK_EQ(reports[0].bytes[0], 0x31u);
+    CHECK_EQ(reports[0].bytes[1], 1u);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, t + 1000000ull, NULL, 0u, 1u, reports), 0u);
+    n = tb710fu_pogo_tp_feed(&state, t + 2000000ull, NULL, 0u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(reports[0].length, 4u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), 2u);
+
+    /* A physical click with an active contact raises only primary pressure. */
+    tb710fu_pogo_tp_init(&state);
+    mt2_contact(&contacts[0], 7u, 1u, 1605u, 939u);
+    mt2_contact(&contacts[1], 8u, 1u, 1700u, 950u);
+    n = tb710fu_pogo_tp_feed(&state, t, contacts, 2u, 1u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(reports[0].length, 22u);
+    CHECK_EQ(reports[0].bytes[1], 1u);
+    CHECK_EQ(reports[0].bytes[11], 100u);   /* primary pressure ~200 g */
+    CHECK_EQ(reports[0].bytes[20], 10u);    /* second finger stays ~20 g */
+    n = tb710fu_pogo_tp_feed(&state, t + 10000000ull, NULL, 0u, 0u, reports);
+    CHECK_EQ(n, 2u);
+    CHECK_EQ(reports[0].bytes[1], (10u << 3) & 0xFFu);
+
+    /* Cancel flushes active contacts exactly once. */
+    tb710fu_pogo_tp_init(&state);
+    mt2_contact(&contacts[0], 1u, 1u, 1605u, 939u);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, t, contacts, 1u, 0u, reports), 1u);
+    n = tb710fu_pogo_tp_cancel(&state, t + 1000000ull, reports);
+    CHECK(n >= 1u);
+    CHECK_EQ(state.active, 0u);
+    CHECK_EQ(tb710fu_pogo_tp_cancel(&state, t + 2000000ull, reports), 0u);
+
+    /* Out-of-range raw coordinates clamp to the physical surface. */
+    tb710fu_pogo_tp_init(&state);
+    mt2_contact(&contacts[0], 2u, 1u, 65535u, 65535u);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, t, contacts, 1u, 0u, reports), 1u);
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &finger_state,
+                      &identifier, &angle);
+    CHECK_EQ(x, 2175);
+    CHECK_EQ(y, -2500);
+    CHECK_EQ(angle, 4u);
+}
+
+static void test_pogo_trackpad_features(void)
+{
+    uint8_t out[160];
+    uint8_t cache[160];
+    uint8_t request[4];
+    size_t n = 0u;
+    size_t cached_len = 0u;
+
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0xD1u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 2u);
+    CHECK_EQ(out[0], 0xD1u);
+    CHECK_EQ(out[1], 0x6Eu);   /* Family ID 110 (Apple Silicon FIFO) */
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0xD3u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 15u);
+    CHECK_EQ(out[0], 0xD3u);
+    CHECK_EQ(out[1], 0x01u);
+    CHECK_EQ(out[2], 18u);     /* rows 18 */
+    CHECK_EQ(out[3], 26u);     /* columns 26 */
+    CHECK_EQ(out[9], 0x00u);   /* Max Packet Size = 1024 LE at payload[8..11] */
+    CHECK_EQ(out[10], 0x04u);
+    CHECK_EQ(out[11], 0x00u);
+    CHECK_EQ(out[12], 0x00u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0xD0u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 16u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0xA1u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 7u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0x7Fu, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 3u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0xC8u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 2u);
+    CHECK_EQ(out[1], 0x08u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0x02u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 2u);
+    CHECK_EQ(out[0], 0x02u);
+    CHECK_EQ(out[1], 0x01u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0x00u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 2u);
+    CHECK_EQ(out[0], 0x00u);
+    CHECK_EQ(out[1], 0x01u);
+
+    /* D9 describes the physical 87.00 x 49.00 mm Pogo surface with 16B payload. */
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0xD9u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 17u);
+    CHECK_EQ(out[0], 0xD9u);
+    CHECK_EQ(out[1], 0xFCu);   /* width 8700 = 0x21FC */
+    CHECK_EQ(out[2], 0x21u);
+    CHECK_EQ(out[3], 0u);
+    CHECK_EQ(out[4], 0u);
+    CHECK_EQ(out[5], 0x24u);   /* height 4900 = 0x1324 */
+    CHECK_EQ(out[6], 0x13u);
+    CHECK_EQ(out[9], 0x02u);   /* minX -4350 = 0xEF02 */
+    CHECK_EQ(out[10], 0xEFu);
+    CHECK_EQ(out[11], 0u);     /* minY 0 */
+    CHECK_EQ(out[12], 0u);
+    CHECK_EQ(out[13], 0xFEu);  /* maxX +4350 = 0x10FE */
+    CHECK_EQ(out[14], 0x10u);
+    CHECK_EQ(out[15], 0x24u);  /* maxY +4900 = 0x1324 */
+    CHECK_EQ(out[16], 0x13u);
+
+    /* 0xDB aggregate report is declined so the driver reads 6 individual TLVs. */
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0xDBu, NULL, 0u, out, sizeof(out), &n), 0);
+    CHECK_EQ(n, 0u);
+    /* macOS 27 also asks for report 0x73: id plus the one advertised byte. */
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0x73u, NULL, 0u, out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 2u);
+    CHECK_EQ(out[0], 0x73u);
+    CHECK_EQ(out[1], 0x01u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0x99u, NULL, 0u, out, sizeof(out), &n), 0);
+    CHECK_EQ(n, 0u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0x01u, NULL, 0u, out, sizeof(out), &n), 0);
+
+    /* Feature command received with report id 0x01; its reply is served by a
+     * later getReport(0x01). */
+    request[0] = 0x01u;
+    request[1] = 0xD3u;
+    request[2] = 0u;
+    request[3] = 0u;
+    CHECK_EQ(tb710fu_pogo_tp_make_reply(request, sizeof(request),
+                                        cache, sizeof(cache), &cached_len), 1);
+    CHECK_EQ(cached_len, 5u);
+    CHECK_EQ(cache[0], 0x01u);
+    CHECK_EQ(cache[1], 0xD3u);
+    CHECK_EQ(cache[2], 0x00u);
+    CHECK_EQ(cache[3], 0x0Eu);
+    CHECK_EQ(cache[4], 0x00u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0x01u, cache, cached_len,
+                                       out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 5u);
+    CHECK(memcmp(out, cache, 5u) == 0);
+
+    request[1] = 0xDBu;
+    CHECK_EQ(tb710fu_pogo_tp_make_reply(request, sizeof(request),
+                                        cache, sizeof(cache), &cached_len), 0);
+    CHECK_EQ(cached_len, 0u);
+    request[1] = 0xD9u;
+    CHECK_EQ(tb710fu_pogo_tp_make_reply(request, sizeof(request),
+                                        cache, sizeof(cache), &cached_len), 1);
+    CHECK_EQ(cached_len, 17u);
+    CHECK_EQ(cache[0], 0xD9u);
+    CHECK_EQ(cache[1], 0xFCu);
+    CHECK_EQ(cache[5], 0x24u);
+    request[1] = 0x7Fu;
+    CHECK_EQ(tb710fu_pogo_tp_make_reply(request, sizeof(request),
+                                        cache, sizeof(cache), &cached_len), 1);
+    CHECK_EQ(cached_len, 5u);
+    CHECK_EQ(cache[1], 0x7Fu);
+    CHECK_EQ(cache[3], 0x02u);
+    request[1] = 0x73u;
+    CHECK_EQ(tb710fu_pogo_tp_make_reply(request, sizeof(request),
+                                        cache, sizeof(cache), &cached_len), 1);
+    CHECK_EQ(cached_len, 5u);
+    CHECK_EQ(cache[0], 0x01u);
+    CHECK_EQ(cache[1], 0x73u);
+    CHECK_EQ(cache[3], 0x01u);
+    CHECK_EQ(cache[4], 0x00u);
+    CHECK_EQ(tb710fu_pogo_tp_get_report(0x01u, cache, cached_len,
+                                       out, sizeof(out), &n), 1);
+    CHECK_EQ(n, 5u);
+    CHECK(memcmp(out, cache, 5u) == 0);
+    request[1] = 0x55u;
+    CHECK_EQ(tb710fu_pogo_tp_make_reply(request, sizeof(request),
+                                        cache, sizeof(cache), &cached_len), 0);
+    CHECK_EQ(cached_len, 0u);
+    CHECK_EQ(tb710fu_pogo_tp_make_reply(request, 1u, cache, sizeof(cache), &cached_len), 0);
+    CHECK_EQ(tb710fu_pogo_tp_make_reply(request, sizeof(request),
+                                        cache, 4u, &cached_len), 0);
+}
+
+static void test_pogo_trackpad_curve_scale(void)
+{
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(65536u, 65536u), 65536u);
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(39322u, 65536u), 39322u);
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(0u, 163840u), 0u);
+    /* 2.5x linear degree-root multiplier in 16.16 is 163840 */
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(65536u, 163840u), 163840u);
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(58982u, 163840u), 147455u);
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(39322u, 163840u), 98305u);
+    /* 2.4x linear multiplier rounded in 16.16 is 157286 */
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(65536u, 157286u), 157286u);
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(58982u, 157286u), 141556u);
+    CHECK_EQ(tb710fu_pogo_tp_scale_gain(2000000000u, 131072u), 0x7fffffffu);
+}
+
+static void test_pogo_led(void)
+{
+    struct tb710fu_pogo_led_state led;
+    struct tb710fu_pogo_led_status snap;
+
+    tb710fu_pogo_led_init(&led);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
+
+    /* A new link must synchronise the host state once, even when it is off. */
+    tb710fu_pogo_led_note_link_refresh(&led);
+    CHECK_EQ(led.link_epoch, 1u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
+    tb710fu_pogo_led_note_send(&led, 1);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
+    CHECK_EQ(led.applied_caps, 0u);
+
+    /* Outside a local toggle window host output remains authoritative. */
+    tb710fu_pogo_led_note_host_caps(&led, 1u);
+    CHECK_EQ(led.desired_caps, 1u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
+    tb710fu_pogo_led_note_send(&led, 1);
+    CHECK_EQ(led.applied_caps, 1u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
+    tb710fu_pogo_led_note_host_caps(&led, 0u);
+    CHECK_EQ(led.desired_caps, 0u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
+    tb710fu_pogo_led_note_send(&led, 1);
+    CHECK_EQ(led.applied_caps, 0u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
+
+    /* Duplicate host outputs are harmless and do not create a send loop. */
+    tb710fu_pogo_led_note_host_caps(&led, 0u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
+
+    /* A failed write leaves the value pending and cannot claim it applied. */
+    tb710fu_pogo_led_note_host_caps(&led, 1u);
+    tb710fu_pogo_led_note_send(&led, 0);
+    CHECK_EQ(led.applied_epoch, 0u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
+    CHECK_EQ(led.send_failures, 1u);
+
+    /* Detach preserves the host's desired state; reconnect re-applies it. */
+    tb710fu_pogo_led_note_link_lost(&led);
+    CHECK_EQ(led.desired_caps, 1u);
+    CHECK_EQ(led.applied_epoch, 0u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
+    tb710fu_pogo_led_note_link_refresh(&led);
+    CHECK_EQ(led.link_epoch, 2u);
+    CHECK_EQ(led.desired_caps, 1u);
+    tb710fu_pogo_led_note_send(&led, 1);
+    CHECK_EQ(led.applied_caps, 1u);
+    CHECK_EQ(led.applied_epoch, 2u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
+
+    /* Wake/enable retry changes the epoch even when the value is unchanged. */
+    tb710fu_pogo_led_note_link_refresh(&led);
+    CHECK_EQ(led.link_epoch, 3u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
+    tb710fu_pogo_led_note_send(&led, 1);
+    CHECK_EQ(led.resends, 1u);
+
+    /* Rapid host changes coalesce to the last state. */
+    for (unsigned i = 0u; i < 100u; ++i) {
+        tb710fu_pogo_led_note_host_caps(&led, (i & 1u) == 0u ? 1u : 0u);
+    }
+    CHECK_EQ(led.desired_caps, 0u);
+    tb710fu_pogo_led_note_send(&led, 1);
+    CHECK_EQ(led.applied_caps, 0u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
+
+    tb710fu_pogo_led_snapshot(&led, &snap);
+    CHECK_EQ(snap.desired_caps, 0u);
+    CHECK_EQ(snap.applied_caps, 0u);
+    CHECK_EQ(snap.link_epoch, 3u);
+    CHECK_EQ(snap.system_updates, 104u);
+    CHECK_EQ(snap.send_attempts, 7u);
+    CHECK_EQ(snap.send_successes, 6u);
+    CHECK_EQ(snap.send_failures, 1u);
+
+    /* Physical key-edge mirror: local toggle wins over the immediate host
+     * Caps=0 echo during the guard window, then host updates work again. */
+    struct tb710fu_pogo_led_state mirrored;
+    tb710fu_pogo_led_init(&mirrored);
+    tb710fu_pogo_led_note_link_refresh(&mirrored);
+    tb710fu_pogo_led_note_send(&mirrored, 1);
+
+    tb710fu_pogo_led_note_local_toggle(&mirrored);
+    CHECK_EQ(mirrored.desired_caps, 1u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&mirrored), 1);
+    tb710fu_pogo_led_note_host_caps_suppressed(&mirrored);
+    CHECK_EQ(mirrored.desired_caps, 1u);
+    CHECK_EQ(mirrored.system_updates, 1u);
+    tb710fu_pogo_led_note_send(&mirrored, 1);
+    CHECK_EQ(mirrored.applied_caps, 1u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&mirrored), 0);
+
+    /* A held key produces only one toggle; the next press toggles back. */
+    tb710fu_pogo_led_note_local_toggle(&mirrored);
+    CHECK_EQ(mirrored.desired_caps, 0u);
+    tb710fu_pogo_led_note_host_caps_suppressed(&mirrored);
+    CHECK_EQ(mirrored.desired_caps, 0u);
+    tb710fu_pogo_led_note_send(&mirrored, 1);
+    CHECK_EQ(mirrored.applied_caps, 0u);
+
+    /* Window expiry: explicit host changes take effect again. */
+    tb710fu_pogo_led_note_host_caps(&mirrored, 1u);
+    CHECK_EQ(mirrored.desired_caps, 1u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&mirrored), 1);
+    tb710fu_pogo_led_note_send(&mirrored, 1);
+    CHECK_EQ(mirrored.applied_caps, 1u);
+
+    /* Local toggle state survives detach/attach and is re-sent on relink. */
+    tb710fu_pogo_led_note_link_lost(&mirrored);
+    CHECK_EQ(mirrored.desired_caps, 1u);
+    tb710fu_pogo_led_note_link_refresh(&mirrored);
+    CHECK_EQ(mirrored.desired_caps, 1u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&mirrored), 1);
+    tb710fu_pogo_led_note_send(&mirrored, 1);
+    CHECK_EQ(mirrored.applied_caps, 1u);
+    CHECK_EQ(mirrored.link_epoch, 2u);
+}
+
+static void test_pogo_trackpad_pure_move_and_freeze(void)
+{
+    struct tb710fu_pogo_tp_state state;
+    struct tb710fu_pogo_tp_contact contacts[2];
+    struct tb710fu_pogo_tp_report reports[TB710FU_POGO_TP_MAX_REPORTS];
+    const uint64_t t0 = 1000000000ull;
+    int x, y, last_x, last_y;
+    unsigned type, st, ident, angle, n;
+
+    /* Idle state: non-empty tip frame is NOT pure move; empty frame IS. */
+    tb710fu_pogo_tp_init(&state);
+    mt2_contact(&contacts[0], 3u, 1u, 1000u, 900u);
+    CHECK_EQ(tb710fu_pogo_tp_is_pure_move(&state, contacts, 1u, 0u), 0);
+    CHECK_EQ(tb710fu_pogo_tp_is_pure_move(&state, NULL, 0u, 0u), 1);
+
+    /* Touch-down emits START; subsequent motion without tip/button change is pure. */
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, t0, contacts, 1u, 0u, reports), 1u);
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &st, &ident, &angle);
+    CHECK_EQ(st, TB710FU_MT2_STATE_START);
+    mt2_contact(&contacts[0], 3u, 1u, 1060u, 920u);
+    CHECK_EQ(tb710fu_pogo_tp_is_pure_move(&state, contacts, 1u, 0u), 1);
+    CHECK_EQ(tb710fu_pogo_tp_is_pure_move(&state, contacts, 1u, 1u), 0);
+    mt2_contact(&contacts[1], 7u, 1u, 2000u, 1400u);
+    CHECK_EQ(tb710fu_pogo_tp_is_pure_move(&state, contacts, 2u, 0u), 0);
+    mt2_contact(&contacts[0], 3u, 0u, 0u, 0u);
+    CHECK_EQ(tb710fu_pogo_tp_is_pure_move(&state, contacts, 1u, 0u), 0);
+
+    /* Last valid ACTIVE position at (1060,920); Tip=0 with (0,0) freezes STOP there. */
+    mt2_contact(&contacts[0], 3u, 1u, 1060u, 920u);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, t0 + 8000000ull, contacts, 1u, 0u, reports), 1u);
+    mt2_decode_finger(&reports[0].bytes[4], &last_x, &last_y, &type, &st, &ident, &angle);
+    CHECK_EQ(st, TB710FU_MT2_STATE_ACTIVE);
+    mt2_contact(&contacts[0], 3u, 0u, 0u, 0u);
+    n = tb710fu_pogo_tp_feed(&state, t0 + 9000000ull, contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 2u);
+    mt2_decode_finger(&reports[0].bytes[4], &x, &y, &type, &st, &ident, &angle);
+    CHECK_EQ(st, TB710FU_MT2_STATE_STOP);
+    CHECK_EQ(x, last_x);
+    CHECK_EQ(y, last_y);
+}
+
+static void test_pogo_gestures(void)
+{
+    struct tb710fu_pogo_motion pad = {0};
+    struct tb710fu_pogo_delta d;
+    int8_t id[] = {1, 3, 6, 15};
+    int32_t x[] = {400, 600, 800, 1000}, y[] = {500, 500, 500, 500};
+    uint8_t report[5];
+    const unsigned all = POGO_PINCH | POGO_THREE_X | POGO_THREE_Y | POGO_FOUR_X | POGO_FOUR_Y;
+    const uint8_t pan[] = {0x05, 0x0c, 0x0a, 0x38, 0x02, 0x95, 1, 0x81, 6};
+    CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_pogo_mouse_descriptor,
+                                   tb710fu_hid_pogo_mouse_descriptor_bytes, 0u), 40u);
+    CHECK(contains_bytes(tb710fu_hid_pogo_mouse_descriptor,
+                         tb710fu_hid_pogo_mouse_descriptor_bytes, pan, sizeof(pan)));
+    CHECK_EQ(tb710fu_hid_pogo_mouse_report(7, -1, 2, -3, 4, report, 4), 0u);
+    CHECK_EQ(tb710fu_hid_pogo_mouse_report(7, -1, 2, -3, 4, report, sizeof(report)), 5u);
+    CHECK(report[0] == 3 && report[1] == 255 && report[2] == 2 && report[3] == 253 && report[4] == 4);
+
+    const uint32_t defaults = pogo_pack_options(all, 150, 22);
+    const uint32_t noGestures = pogo_pack_options(0, 150, 22);
+#define STEP(n) pogo_motion_step(&pad, (n), id, x, y, defaults, 0)
+    CHECK(!STEP(1).claimed && !pad.count);
+    CHECK(!STEP(2).claimed);
+    CHECK(!STEP(1).claimed && pad.mode == POGO_UNTIL_UP);
+    x[0] += 96;
+    CHECK(STEP(1).claimed);
+    x[0] -= 96;
+    CHECK(STEP(2).claimed);
+    CHECK(!STEP(0).claimed && !pad.count);
+    (void)STEP(2);
+    CHECK(!pogo_motion_step(&pad, 1, id + 1, x + 1, y + 1, defaults, 0).claimed);
+    CHECK(STEP(1).claimed);
+    (void)STEP(0);
+    (void)STEP(2);
+    x[0] = x[1] = 500; y[0] = 400; y[1] = 600;
+    d = STEP(2);
+    CHECK(d.claimed && !d.pan && !d.wheel && !d.zoom);
+    (void)STEP(0);
+    x[0] = 400; x[1] = 600; y[0] = y[1] = 500;
+    (void)STEP(2);
+    x[0] -= 95; x[1] += 95;
+    CHECK(!pogo_motion_step(&pad, 2, id, x, y, noGestures, 0).claimed);
+    x[1]++;
+    d = pogo_motion_step(&pad, 2, id, x, y, noGestures, 0);
+    CHECK(d.claimed && !d.pan && !d.wheel && !d.zoom);
+    (void)STEP(0);
+    x[0] = 400; x[1] = 600;
+    (void)STEP(2);
+    x[1] += 80;
+    d = STEP(2);
+    CHECK(d.claimed && !d.zoom && !d.pan && !d.wheel);
+    x[1] -= 80;
+    (void)STEP(0);
+    (void)STEP(2);
+    x[0] += 27; x[1] += 27;
+    CHECK(!STEP(2).claimed);
+    x[0]++; x[1]++; y[0] -= 56; y[1] -= 56;
+    d = STEP(2);
+    CHECK(d.claimed && d.pan == 1 && d.wheel == 2 && !d.zoom);
+    x[0] -= 60; x[1] += 60;
+    CHECK(!STEP(2).zoom);
+    (void)STEP(0);
+    (void)STEP(2);
+    x[0] -= 55; x[1] += 55;
+    d = STEP(2);
+    CHECK(d.zoom == 1 && d.claimed && !d.wheel && !d.pan);
+    x[0] += 55; x[1] -= 55;
+    CHECK(STEP(2).zoom == -1);
+    (void)STEP(0);
+
+    for (unsigned n = 3; n <= 4; ++n) {
+        (void)STEP(n);
+        for (unsigned i = 0; i < n; ++i) x[i] -= 150;
+        d = STEP(n);
+        CHECK(d.swipeX == -1 && !d.swipeY && !d.wheel && !d.pan);
+        CHECK(!STEP(n).swipeX);
+        (void)STEP(2);
+        y[0] += 100; y[1] += 100;
+        CHECK(!STEP(2).wheel);
+        (void)STEP(0);
+        (void)STEP(n);
+        for (unsigned i = 0; i < n; ++i) y[i] += 151;
+        CHECK(STEP(n).swipeY == 1);
+        (void)STEP(0);
+    }
+    (void)STEP(2);
+    const int8_t firstId = id[0];
+    const int32_t firstX = x[0], firstY = y[0];
+    id[0] = id[1]; x[0] = x[1]; y[0] = y[1];
+    id[1] = firstId; x[1] = firstX; y[1] = firstY;
+    CHECK(!STEP(2).claimed);
+    id[1] = 8;
+    CHECK(STEP(2).claimed && pad.mode == POGO_UNTIL_UP);
+    pogo_motion_reset(&pad);
+    (void)STEP(3);
+    y[0] -= 180; y[1] -= 180; y[2] -= 180;
+    CHECK(!pogo_motion_step(&pad, 3, id, x, y, pogo_pack_options(POGO_FOUR_Y, 150, 22), 0).swipeY);
+    (void)STEP(0);
+    (void)STEP(2);
+    y[0] -= 60; y[1] -= 60;
+    CHECK(!pogo_motion_step(&pad, 2, id, x, y, defaults, 1).wheel);
+    CHECK(pad.mode == POGO_UNTIL_UP);
+#undef STEP
+}
+
+static void test_pogo_scroll_speed(void)
+{
+    struct tb710fu_pogo_motion pad = {0};
+    const int8_t id[] = {1, 2, 3};
+    int32_t x[] = {1000, 1200, 1400}, y[] = {1000, 1000, 1000};
+    struct tb710fu_pogo_delta d;
+    (void)pogo_motion_step(&pad, 2, id, x, y, 0, 0);
+    y[0] -= 28; y[1] -= 28;
+    CHECK(pogo_motion_step(&pad, 2, id, x, y, 0, 0).wheel == 1);
+    (void)pogo_motion_step(&pad, 0, id, x, y, 0, 0);
+#define SCROLL(n, px) pogo_motion_step(&pad, (n), id, x, y, pogo_pack_options(POGO_THREE_X, 150, (px)), 0)
+    (void)SCROLL(2, 30);
+    x[0] += 28; x[1] += 28; y[0] -= 28; y[1] -= 28;
+    d = SCROLL(2, 30);
+    CHECK(d.claimed && !d.pan && !d.wheel);
+    x[0] += 10; x[1] += 10; y[0] -= 10; y[1] -= 10;
+    d = SCROLL(2, 30);
+    CHECK(d.pan == 1 && d.wheel == 1);
+    y[0] -= 37; y[1] -= 37;
+    CHECK(!SCROLL(2, 30).wheel);
+    CHECK(!SCROLL(2, 10).wheel);  // 37/38 of a tick becomes 12/13, not two ticks.
+    y[0] += 24; y[1] += 24;
+    CHECK(!SCROLL(2, 10).wheel);
+    y[0]++; y[1]++;
+    CHECK(SCROLL(2, 10).wheel == -1);
+    y[0] += 12; y[1] += 12;
+    CHECK(!SCROLL(2, 10).wheel);
+    (void)SCROLL(0, 10);
+    (void)SCROLL(2, 10);
+    y[0] += 27; y[1] += 27;
+    CHECK(!SCROLL(2, 10).claimed);
+    y[0]++; y[1]++;
+    CHECK(SCROLL(2, 10).wheel == -2);  // new contact, no old remainder
+    x[0] -= 450; x[1] -= 450; y[0] -= 450; y[1] -= 450;
+    d = SCROLL(2, 8);
+    CHECK(d.pan == -45 && d.wheel == 44);
+    x[0] += 451; x[1] += 451;
+    d = SCROLL(2, 8);
+    CHECK(d.claimed && !d.pan && !d.wheel && pad.mode == POGO_UNTIL_UP);
+    (void)SCROLL(0, 8);
+    (void)SCROLL(3, 30);
+    for (unsigned i = 0; i < 3; ++i) x[i] += 149;
+    CHECK(!SCROLL(3, 30).swipeX);
+    for (unsigned i = 0; i < 3; ++i) x[i]++;
+    CHECK(SCROLL(3, 10).swipeX == 1);
+#undef SCROLL
+}
+
+static void test_pogo_trackpad_ts21_wrap(void)
+{
+    /* The 21-bit ms timestamp wraps every 0x200000 ms (~34.95 min).  A plain
+     * signed subtraction of the masked values sees the wrap as a backwards
+     * jump and pins the timestamp to the +1 ms fallback forever. */
+    struct tb710fu_pogo_tp_state state;
+    struct tb710fu_pogo_tp_contact contacts[1];
+    struct tb710fu_pogo_tp_report reports[TB710FU_POGO_TP_MAX_REPORTS];
+    uint64_t t = 1000000000ull;
+    unsigned n;
+
+    tb710fu_pogo_tp_init(&state);
+    /* Establish epoch_ns at t via an empty frame (no contact, no button). */
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, t, NULL, 0u, 0u, reports), 0u);
+    mt2_contact(&contacts[0], 3u, 1u, 1000u, 900u);
+    /* First touch lands 3 ms before the wrap. */
+    n = tb710fu_pogo_tp_feed(&state, t + (0x1FFFFFull - 3u) * 1000000ull,
+                             contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), 0x1FFFFCu);
+
+    /* +8 ms crosses the wrap: ts21 must be 4, not a +1 ms fallback. */
+    mt2_contact(&contacts[0], 3u, 1u, 1200u, 900u);
+    n = tb710fu_pogo_tp_feed(&state, t + (0x200000ull + 5u) * 1000000ull,
+                             contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), 5u);
+
+    /* Subsequent frames stay on real time after the wrap. */
+    mt2_contact(&contacts[0], 3u, 1u, 1400u, 900u);
+    n = tb710fu_pogo_tp_feed(&state, t + (0x200000ull + 21u) * 1000000ull,
+                             contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), 21u);
+
+    /* A long idle gap (> half the 21-bit range) also resyncs to target_ms. */
+    mt2_contact(&contacts[0], 3u, 1u, 1600u, 900u);
+    n = tb710fu_pogo_tp_feed(&state, t + (0x200000ull + 21u + 1200000ull) * 1000000ull,
+                             contacts, 1u, 0u, reports);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(mt_header_ts21(reports[0].bytes), (21u + 1200000u) & 0x1FFFFFu);
+}
 
 int main(void)
 {
     test_backlight_panel();
     test_geni();
     test_nvt();
+    test_nvt_resume_recovery();
     test_tracker();
     test_hid();
+    test_pogo_gestures();
+    test_pogo_scroll_speed();
     test_input_bootargs();
     test_spmi_and_keys();
     test_firmware();
     test_nvt_download();
+    test_pogo_keyboard_descriptor();
+    test_pogo_key_state_machine();
+    test_pogo_trackpad_descriptor();
+    test_pogo_trackpad_reports();
+    test_pogo_trackpad_ts21_wrap();
+    test_pogo_trackpad_features();
+    test_pogo_trackpad_curve_scale();
+    test_pogo_trackpad_pure_move_and_freeze();
+    test_pogo_led();
+    test_nvt_pen();
+    test_cps8601();
 
     if (g_failures) {
         printf("FAILED %d of %d checks\n", g_failures, g_checks);

@@ -24,6 +24,20 @@ ROOT = Path(__file__).resolve().parents[1]
 # Portable host C/C++ tests: (name, lang, sources, include_dirs, extra_flags)
 HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
     (
+        "tb710fu_camera_uvc",
+        "c++",
+        ["tests/tb710fu_camera_uvc.cpp"],
+        [],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_iris_picture",
+        "c++",
+        ["scripts/tests/tb710fu_iris_picture_test.cpp"],
+        ["package/Tb710fuIris/qcom-iris/kernel"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_power_policy",
         "c++",
         ["tests/tb710fu-power-policy.cpp"],
@@ -213,6 +227,7 @@ def run_python_and_static_suite() -> list[CaseResult]:
     checks: list[tuple[str, str, list[str]]] = [
         ("python-unittest", "tests", [py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"]),
         ("python-unittest", "tools", [py, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py", "-v"]),
+        ("host-c", "tb710fu_launchd_policy", [py, "scripts/check-tb710fu-launchd-host.py"]),
         ("static-verify", "verify_kernel_l1_series", [py, "tools/verify/verify_kernel_l1.py", "--check-series"]),
         ("static-verify", "check_refs", [py, "tools/verify/check_refs.py"]),
         ("static-verify", "tb710fu_bootargs_check", [py, "tools/tb710fu_bootargs.py", "--check"]),

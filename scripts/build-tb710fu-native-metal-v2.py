@@ -695,6 +695,10 @@ def build_native_metal_v2(
     addon_cmd.append(addon_bin)
     run(addon_cmd, env=dict(os.environ, ADRENO_PLUGIN_DIR=str(out_dir)))
 
+    # The preserve-data update does not reinstall the userdata firmware tree.
+    # The sensor driver consumes this entry before native_gpu_addon_release().
+    from tb710fu_sensor_addon import include_board_sensors, SENSOR_PATH, SENSOR_SHA256
+    addon_bin.write_bytes(include_board_sensors(addon_bin.read_bytes()))
     addon_bytes = addon_bin.stat().st_size
     if budget_bytes > 0:
         require(addon_bytes <= budget_bytes, f"gpuaddon.bin ({addon_bytes} B) exceeds budget ({budget_bytes} B)")
@@ -708,6 +712,8 @@ def build_native_metal_v2(
         "addon": addon_bin.name,
         "addon_bytes": addon_bytes,
         "addon_sha256": sha256_file(addon_bin),
+        "sensor_path": SENSOR_PATH,
+        "sensor_sha256": SENSOR_SHA256,
         "budget_bytes": budget_bytes,
         "cdhashes": [cdhash],
     }
