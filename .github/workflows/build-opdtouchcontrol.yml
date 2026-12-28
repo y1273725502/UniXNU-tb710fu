@@ -1,0 +1,44 @@
+name: build-opdtouchcontrol
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          swiftc --version
+          clang++ --version | head -2
+
+      - name: Build OPDTouchControl
+        run: |
+          bash tools/tb710fu-touch-suite/build-only.sh "$RUNNER_TEMP/tb710fu-touch-suite"
+
+      - name: Package deploy artifact
+        run: |
+          set -euo pipefail
+          deploy="$RUNNER_TEMP/OPDTouchControl-deploy"
+          mkdir -p "$deploy"
+          ditto "$RUNNER_TEMP/tb710fu-touch-suite/OPDTouchControl/OPDTouchControl.app" "$deploy/OPDTouchControl.app"
+          cp tools/tb710fu-touch-suite/OPDTouchControl/install.sh "$deploy/install.sh"
+          cp tools/tb710fu-touch-suite/OPDTouchControl/org.unixnu.opd-touch-ui.plist "$deploy/org.unixnu.opd-touch-ui.plist"
+          cp tools/tb710fu-touch-suite/opd-display-scale "$deploy/opd-display-scale"
+          cp tools/tb710fu-touch-suite/opd-display-rotate "$deploy/opd-display-rotate"
+          chmod +x "$deploy/install.sh"
+          cd "$RUNNER_TEMP"
+          zip -qry "$RUNNER_TEMP/OPDTouchControl-macos-arm64-deploy.zip" OPDTouchControl-deploy
+          ls -lh "$RUNNER_TEMP/OPDTouchControl-macos-arm64-deploy.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OPDTouchControl-macos-arm64-deploy
+          path: ${{ runner.temp }}/OPDTouchControl-macos-arm64-deploy.zip
+          retention-days: 7
