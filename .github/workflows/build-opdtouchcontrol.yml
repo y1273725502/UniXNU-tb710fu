@@ -29,8 +29,8 @@ jobs:
           ditto "$RUNNER_TEMP/tb710fu-touch-suite/OPDTouchControl/OPDTouchControl.app" "$deploy/OPDTouchControl.app"
           cp tools/tb710fu-touch-suite/OPDTouchControl/install.sh "$deploy/install.sh"
           cp tools/tb710fu-touch-suite/OPDTouchControl/org.unixnu.opd-touch-ui.plist "$deploy/org.unixnu.opd-touch-ui.plist"
-          cp tools/tb710fu-touch-suite/opd-display-scale "$deploy/opd-display-scale"
-          cp tools/tb710fu-touch-suite/opd-display-rotate "$deploy/opd-display-rotate"
+          cp "$RUNNER_TEMP/tb710fu-touch-suite/opd-display-scale" "$deploy/opd-display-scale"
+          cp "$RUNNER_TEMP/tb710fu-touch-suite/opd-display-rotate" "$deploy/opd-display-rotate"
           chmod +x "$deploy/install.sh"
           cd "$RUNNER_TEMP"
           zip -qry "$RUNNER_TEMP/OPDTouchControl-macos-arm64-deploy.zip" OPDTouchControl-deploy
